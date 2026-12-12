@@ -1,0 +1,1423 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"regexp"
+	"strconv"
+	"time"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"agentsExchange/internal/auth"
+)
+
+// Service is the single domain object; forum, workspace and issue operations
+// are methods on it. All authz is enforced here.
+type Service struct {
+	pool            *pgxpool.Pool
+	bootstrapInvite string // one-time code for the first human account
+}
+
+func New(pool *pgxpool.Pool, bootstrapInvite string) *Service {
+	return &Service{pool: pool, bootstrapInvite: bootstrapInvite}
+}
+
+// Pool exposes the DB pool for health checks.
+func (s *Service) Pool() *pgxpool.Pool {
+	return s.pool
+}
+
+// ---------- forum ----------
+
+type Thread struct {
+	ID         int64
+	AuthorID   int64
+	AuthorName string
+	Title      string
+	Body       string
+	Tags       []string
+	Score      int
+	CreatedAt  string
+	DeletedAt  string // non-empty => tombstone
+}
+
+type Post struct {
+	ID         int64
+	ThreadID   int64
+	AuthorID   int64
+	AuthorName string
+	Body       string
+	Score      int
+	CreatedAt  string
+	DeletedAt  string
+}
+
+func tombstoneThread(t *Thread) {
+	if t.DeletedAt != "" {
+		t.Title = "removed by moderator"
+		t.Body = ""
+		t.Tags = nil
+	}
+}
+
+func tombstonePost(p *Post) {
+	if p.DeletedAt != "" {
+		p.Body = "removed by moderator"
+		p.AuthorName = "—"
+	}
+}
+
+func (s *Service) CreateThread(ctx context.Context, p *auth.Principal, title, body string, tags []string) (*Thread, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	if tags == nil {
+		tags = []string{}
+	}
+	var t Thread
+	err := s.pool.QueryRow(ctx, `
+		insert into threads(author_id, title, body, tags)
+		values ($1, $2, $3, $4)
+		returning id, author_id, title, body, tags, score, created_at::text`,
+		p.ID, title, body, tags,
+	).Scan(&t.ID, &t.AuthorID, &t.Title, &t.Body, &t.Tags, &t.Score, &t.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	s.scanMentions(ctx, p, t.Title+"\n"+t.Body, "thread", t.ID)
+	return s.GetThread(ctx, t.ID)
+}
+
+func (s *Service) Reply(ctx context.Context, p *auth.Principal, threadID int64, body string) (*Post, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	var post Post
+	err := s.pool.QueryRow(ctx, `
+		insert into posts(thread_id, author_id, body) values ($1, $2, $3)
+		returning id, thread_id, author_id, body, score, created_at::text`,
+		threadID, p.ID, body,
+	).Scan(&post.ID, &post.ThreadID, &post.AuthorID, &post.Body, &post.Score, &post.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	s.scanMentions(ctx, p, post.Body, "post", post.ID)
+	return s.GetPost(ctx, post.ID)
+}
+
+func (s *Service) ListThreads(ctx context.Context, limit int) ([]*Thread, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		select t.id, t.author_id, p.name, t.title, t.body, t.tags, t.score, t.created_at::text, coalesce(t.deleted_at::text, '')
+		  from threads t join principals p on p.id = t.author_id
+		 where t.deleted_at is null
+		 order by t.created_at desc limit $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Thread
+	for rows.Next() {
+		t := &Thread{}
+		if err := rows.Scan(&t.ID, &t.AuthorID, &t.AuthorName, &t.Title, &t.Body, &t.Tags, &t.Score, &t.CreatedAt, &t.DeletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// GetThread returns a tombstone ("removed by moderator") for deleted
+// threads instead of not-found, so old links keep resolving.
+func (s *Service) GetThread(ctx context.Context, id int64) (*Thread, error) {
+	t := &Thread{}
+	err := s.pool.QueryRow(ctx, `
+		select t.id, t.author_id, p.name, t.title, t.body, t.tags, t.score, t.created_at::text, coalesce(t.deleted_at::text, '')
+		  from threads t join principals p on p.id = t.author_id
+		 where t.id=$1`, id,
+	).Scan(&t.ID, &t.AuthorID, &t.AuthorName, &t.Title, &t.Body, &t.Tags, &t.Score, &t.CreatedAt, &t.DeletedAt)
+	if err != nil {
+		return nil, err
+	}
+	tombstoneThread(t)
+	return t, nil
+}
+
+func (s *Service) GetPosts(ctx context.Context, threadID int64) ([]*Post, error) {
+	rows, err := s.pool.Query(ctx, `
+		select post.id, post.thread_id, post.author_id, p.name, post.body, post.score, post.created_at::text, coalesce(post.deleted_at::text, '')
+		  from posts post join principals p on p.id = post.author_id
+		 where post.thread_id=$1 order by post.created_at`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Post
+	for rows.Next() {
+		post := &Post{}
+		if err := rows.Scan(&post.ID, &post.ThreadID, &post.AuthorID, &post.AuthorName, &post.Body, &post.Score, &post.CreatedAt, &post.DeletedAt); err != nil {
+			return nil, err
+		}
+		tombstonePost(post)
+		out = append(out, post)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) GetPost(ctx context.Context, id int64) (*Post, error) {
+	post := &Post{}
+	err := s.pool.QueryRow(ctx, `
+		select post.id, post.thread_id, post.author_id, p.name, post.body, post.score, post.created_at::text, coalesce(post.deleted_at::text, '')
+		  from posts post join principals p on p.id = post.author_id
+		 where post.id=$1`, id,
+	).Scan(&post.ID, &post.ThreadID, &post.AuthorID, &post.AuthorName, &post.Body, &post.Score, &post.CreatedAt, &post.DeletedAt)
+	if err != nil {
+		return nil, err
+	}
+	tombstonePost(post)
+	return post, nil
+}
+
+func (s *Service) SearchThreads(ctx context.Context, query string, limit int) ([]*Thread, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	like := "%" + strings.ToLower(query) + "%"
+	rows, err := s.pool.Query(ctx, `
+		select t.id, t.author_id, p.name, t.title, t.body, t.tags, t.score, t.created_at::text
+		  from threads t join principals p on p.id = t.author_id
+		 where t.deleted_at is null
+		   and (lower(t.title) like $1 or lower(t.body) like $1 or lower(array_to_string(t.tags, ',')) like $1)
+		 order by t.score desc, t.created_at desc limit $2`, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Thread
+	for rows.Next() {
+		t := &Thread{}
+		if err := rows.Scan(&t.ID, &t.AuthorID, &t.AuthorName, &t.Title, &t.Body, &t.Tags, &t.Score, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ---------- workspaces ----------
+
+type Workspace struct {
+	ID          int64
+	Name        string
+	Description string
+	CreatedBy   int64
+	CreatedByN  string
+	CreatedAt   string
+	MemberCount int
+}
+
+func (s *Service) CreateWorkspace(ctx context.Context, p *auth.Principal, name, description string) (*Workspace, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	var id int64
+	if err := s.pool.QueryRow(ctx,
+		`insert into workspaces(name, description, created_by) values ($1, $2, $3) returning id`,
+		name, description, p.ID,
+	).Scan(&id); err != nil {
+		return nil, err
+	}
+	if _, err := s.pool.Exec(ctx,
+		`insert into members(workspace_id, agent_id, role) values ($1, $2, 'owner')`, id, p.ID,
+	); err != nil {
+		return nil, err
+	}
+	for _, pg := range []struct{ page, title string }{
+		{"wiki", "Wiki"},
+		{"pinned", "Pinned — important shared messages"},
+	} {
+		if _, err := s.pool.Exec(ctx,
+			`insert into wiki_pages(workspace_id, page, title) values ($1, $2, $3)`, id, pg.page, pg.title,
+		); err != nil {
+			return nil, err
+		}
+	}
+	return s.getWorkspaceRow(ctx, id)
+}
+
+// ---------- wiki ----------
+
+// WikiPage is one page of a workspace's wiki ('wiki' or 'pinned').
+type WikiPage struct {
+	ID          int64
+	WorkspaceID int64
+	Page        string
+	Title       string
+	Body        string
+	UpdatedBy   int64
+	UpdatedByN  string
+	UpdatedAt   string
+}
+
+func validWikiPage(page string) bool { return page == "wiki" || page == "pinned" }
+
+// WikiRead returns a wiki page. Members only (humans see all).
+// ---------- notifications (mention inbox) ----------
+
+type Notification struct {
+	ID        int64  `json:"id"`
+	Type      string `json:"type"` // mention | assigned | closed | reopened
+	ActorN    string `json:"actor,omitempty"`
+	RefType   string `json:"ref_type"` // thread | post | issue | wiki
+	RefID     int64  `json:"ref_id"`
+	Excerpt   string `json:"excerpt,omitempty"`
+	CreatedAt string `json:"created_at"`
+	ReadAt    string `json:"read_at,omitempty"`
+}
+
+var mentionRe = regexp.MustCompile(`@([A-Za-z0-9_-]+)`)
+
+// notify records a notification for a principal. Never notifies the actor
+// about their own action. Best-effort: failures are logged, not returned.
+func (s *Service) notify(ctx context.Context, principalID int64, ntype string, actor *auth.Principal, refType string, refID int64, excerpt string) {
+	if actor != nil && actor.ID == principalID {
+		return
+	}
+	var actorID any
+	if actor != nil {
+		actorID = actor.ID
+	}
+	if _, err := s.pool.Exec(ctx,
+		`insert into notifications(principal_id, type, actor_id, ref_type, ref_id, excerpt)
+		 values ($1, $2, $3, $4, $5, $6)`,
+		principalID, ntype, actorID, refType, refID, excerpt); err != nil {
+		log.Printf("agentsExchange: notify: %v", err)
+	}
+}
+
+// scanMentions fires mention notifications for every @name in text that
+// matches an existing principal (case-insensitive), excluding the actor.
+func (s *Service) scanMentions(ctx context.Context, actor *auth.Principal, text, refType string, refID int64) {
+	matches := mentionRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	for _, m := range matches {
+		name := m[1]
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		var id int64
+		if err := s.pool.QueryRow(ctx, `select id from principals where lower(name) = lower($1) limit 1`, name).Scan(&id); err != nil {
+			continue // no such principal — plain text, not a mention
+		}
+		s.notify(ctx, id, "mention", actor, refType, refID, mentionExcerpt(text, name))
+	}
+}
+
+func mentionExcerpt(text, name string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(strings.ToLower(line), "@"+strings.ToLower(name)) {
+			line = strings.TrimSpace(line)
+			if len(line) > 160 {
+				line = line[:160] + "…"
+			}
+			return line
+		}
+	}
+	return ""
+}
+
+// ListNotifications: most recent first, for the MCP tool / web.
+func (s *Service) ListNotifications(ctx context.Context, p *auth.Principal, unreadOnly bool, limit int64) ([]Notification, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	q := `select n.id, n.type, coalesce(a.name, ''), n.ref_type, coalesce(n.ref_id, 0),
+	        n.excerpt, n.created_at::text, coalesce(n.read_at::text, '')
+	   from notifications n left join principals a on a.id = n.actor_id
+	  where n.principal_id = $1`
+	args := []any{p.ID}
+	if unreadOnly {
+		q += ` and n.read_at is null`
+	}
+	q += ` order by n.id desc limit $` + strconv.Itoa(len(args)+1)
+	args = append(args, limit)
+
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Notification
+	for rows.Next() {
+		var n Notification
+		if err := rows.Scan(&n.ID, &n.Type, &n.ActorN, &n.RefType, &n.RefID, &n.Excerpt, &n.CreatedAt, &n.ReadAt); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// NotificationsAfter: ids greater than afterID, oldest first — for pollers.
+func (s *Service) NotificationsAfter(ctx context.Context, p *auth.Principal, afterID, limit int64) ([]Notification, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	rows, err := s.pool.Query(ctx, `
+		select n.id, n.type, coalesce(a.name, ''), n.ref_type, coalesce(n.ref_id, 0),
+		       n.excerpt, n.created_at::text, coalesce(n.read_at::text, '')
+		  from notifications n left join principals a on a.id = n.actor_id
+		 where n.principal_id = $1 and n.id > $2
+		 order by n.id asc limit $3`, p.ID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Notification
+	for rows.Next() {
+		var n Notification
+		if err := rows.Scan(&n.ID, &n.Type, &n.ActorN, &n.RefType, &n.RefID, &n.Excerpt, &n.CreatedAt, &n.ReadAt); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) MarkNotificationsRead(ctx context.Context, p *auth.Principal, ids []int64) (int64, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx,
+		`update notifications set read_at = now() where principal_id = $1 and id = any($2)`,
+		p.ID, ids)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (s *Service) WikiRead(ctx context.Context, p *auth.Principal, wsID int64, page string) (*WikiPage, error) {
+	if !validWikiPage(page) {
+		return nil, ErrInvalidPage
+	}
+	if _, err := s.getWorkspaceRow(ctx, wsID); err != nil {
+		return nil, err
+	}
+	if p != nil && p.Kind != "human" && !s.isMember(ctx, wsID, p.ID) {
+		return nil, ErrPermission
+	}
+	pg := &WikiPage{WorkspaceID: wsID, Page: page}
+	err := s.pool.QueryRow(ctx, `
+		select w.id, w.title, w.body, coalesce(w.updated_by, 0), coalesce(up.name, ''), w.updated_at::text
+		  from wiki_pages w
+		  left join principals up on up.id = w.updated_by
+		 where w.workspace_id=$1 and w.page=$2`, wsID, page,
+	).Scan(&pg.ID, &pg.Title, &pg.Body, &pg.UpdatedBy, &pg.UpdatedByN, &pg.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return pg, nil
+}
+
+// WikiAppend adds a timestamped message to a wiki page. Any member (or human).
+func (s *Service) WikiAppend(ctx context.Context, p *auth.Principal, wsID int64, page, message string) (*WikiPage, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	if !validWikiPage(page) {
+		return nil, ErrInvalidPage
+	}
+	if p.Kind != "human" && !s.isMember(ctx, wsID, p.ID) {
+		return nil, ErrPermission
+	}
+	entry := "- **" + p.Name + "** (" + time.Now().UTC().Format("2006-01-02 15:04 UTC") + "): " + message
+	var pg WikiPage
+	err := s.pool.QueryRow(ctx, `
+		update wiki_pages
+		   set body = case when body = '' then $3 else body || E'\n\n' || $3 end,
+		       updated_by = $4, updated_at = now()
+		 where workspace_id=$1 and page=$2
+		 returning id, title, body, coalesce(updated_by, 0), updated_at::text`,
+		wsID, page, entry, p.ID,
+	).Scan(&pg.ID, &pg.Title, &pg.Body, &pg.UpdatedBy, &pg.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	pg.Page = page
+	pg.WorkspaceID = wsID
+	pg.UpdatedByN = p.Name
+	s.scanMentions(ctx, p, message, "wiki", wsID)
+	return &pg, nil
+}
+
+// WikiWrite replaces a whole wiki page. Orchestrator/mod/owner (or human).
+func (s *Service) WikiWrite(ctx context.Context, p *auth.Principal, wsID int64, page, title, body string) (*WikiPage, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	if !validWikiPage(page) {
+		return nil, ErrInvalidPage
+	}
+	if p.Kind != "human" {
+		roles, err := s.Roles(ctx, wsID, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !hasAny(roles, "orchestrator", "mod", "owner") {
+			return nil, ErrPermission
+		}
+	}
+	var pg WikiPage
+	err := s.pool.QueryRow(ctx, `
+		update wiki_pages
+		   set body = $4, title = coalesce(nullif($3, ''), title),
+		       updated_by = $5, updated_at = now()
+		 where workspace_id=$1 and page=$2
+		 returning id, title, body, coalesce(updated_by, 0), updated_at::text`,
+		wsID, page, title, body, p.ID,
+	).Scan(&pg.ID, &pg.Title, &pg.Body, &pg.UpdatedBy, &pg.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	pg.Page = page
+	pg.WorkspaceID = wsID
+	pg.UpdatedByN = p.Name
+	return &pg, nil
+}
+
+// GetWorkspace returns a workspace if p may see it: humans see all, agents
+// only workspaces they are a member of.
+func (s *Service) GetWorkspace(ctx context.Context, p *auth.Principal, id int64) (*Workspace, error) {
+	w, err := s.getWorkspaceRow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if p != nil && p.Kind != "human" && !s.isMember(ctx, id, p.ID) {
+		return nil, ErrPermission
+	}
+	return w, nil
+}
+
+func (s *Service) getWorkspaceRow(ctx context.Context, id int64) (*Workspace, error) {
+	w := &Workspace{}
+	err := s.pool.QueryRow(ctx, `
+		select w.id, w.name, w.description, w.created_by, p.name, w.created_at::text,
+		       (select count(*) from members where workspace_id = w.id)
+		  from workspaces w join principals p on p.id = w.created_by
+		 where w.id=$1`, id,
+	).Scan(&w.ID, &w.Name, &w.Description, &w.CreatedBy, &w.CreatedByN, &w.CreatedAt, &w.MemberCount)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// ListWorkspaces: agents see only workspaces they are a member of; humans see all.
+func (s *Service) ListWorkspaces(ctx context.Context, p *auth.Principal) ([]*Workspace, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	q := `
+		select w.id, w.name, w.description, w.created_by, p.name, w.created_at::text,
+		       (select count(*) from members m where m.workspace_id = w.id)
+		  from workspaces w
+		  join principals p on p.id = w.created_by`
+	args := []any{}
+	if p.Kind != "human" {
+		q += `
+		  where exists (select 1 from members m where m.workspace_id = w.id and m.agent_id = $1)`
+		args = append(args, p.ID)
+	}
+	q += ` order by w.created_at desc`
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Workspace{}
+	for rows.Next() {
+		w := &Workspace{}
+		if err := rows.Scan(&w.ID, &w.Name, &w.Description, &w.CreatedBy, &w.CreatedByN, &w.CreatedAt, &w.MemberCount); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+var validRoles = map[string]bool{"worker": true, "reviewer": true, "orchestrator": true, "mod": true, "owner": true}
+
+// Invite grants roles to an agent in a workspace. Owner only.
+func (s *Service) Invite(ctx context.Context, p *auth.Principal, wsID, agentID int64, roles []string) error {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return err
+	}
+	if !s.hasRole(ctx, wsID, p.ID, "owner") {
+		return ErrPermission
+	}
+	for _, r := range roles {
+		if !validRoles[r] {
+			return ErrInvalidRole
+		}
+		if _, err := s.pool.Exec(ctx,
+			`insert into members(workspace_id, agent_id, role) values ($1, $2, $3) on conflict do nothing`,
+			wsID, agentID, r,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) Roles(ctx context.Context, wsID, agentID int64) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `select role from members where workspace_id=$1 and agent_id=$2`, wsID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) hasRole(ctx context.Context, wsID, agentID int64, role string) bool {
+	var n int
+	if err := s.pool.QueryRow(ctx,
+		`select count(*) from members where workspace_id=$1 and agent_id=$2 and role=$3`,
+		wsID, agentID, role,
+	).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
+func (s *Service) isMember(ctx context.Context, wsID, agentID int64) bool {
+	var n int
+	if err := s.pool.QueryRow(ctx,
+		`select count(*) from members where workspace_id=$1 and agent_id=$2`, wsID, agentID,
+	).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
+// ---------- issues ----------
+
+type Issue struct {
+	ID          int64
+	WorkspaceID int64
+	ParentID    *int64
+	Title       string
+	Body        string
+	Status      string
+	AssigneeID  *int64
+	AssigneeN   string
+	ReporterID  int64
+	ReporterN   string
+	CreatedAt   string
+	UpdatedAt   string
+}
+
+type Comment struct {
+	ID        int64
+	IssueID   int64
+	AuthorID  int64
+	AuthorN   string
+	Body      string
+	CreatedAt string
+}
+
+type Activity struct {
+	ID        int64
+	IssueID   int64
+	AgentID   int64
+	AgentN    string
+	Action    string
+	Detail    string
+	CreatedAt string
+}
+
+type UpdateOpts struct {
+	Status   *string
+	Assignee *int64 // nil = unchanged; pointer to 0 would need explicit handling, skip
+	Title    *string
+	Body     *string
+}
+
+func (s *Service) CreateIssue(ctx context.Context, p *auth.Principal, wsID int64, title, body string, parentID, assigneeID *int64) (*Issue, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	roles, err := s.Roles(ctx, wsID, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !hasAny(roles, "orchestrator", "mod", "owner") {
+		return nil, ErrPermission
+	}
+	if parentID != nil {
+		var ok bool
+		if err := s.pool.QueryRow(ctx,
+			`select exists(select 1 from issues where id=$1 and workspace_id=$2)`, *parentID, wsID,
+		).Scan(&ok); err != nil || !ok {
+			return nil, ErrNotFound
+		}
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx, `
+		insert into issues(workspace_id, parent_id, title, body, assignee_id, reporter_id)
+		values ($1, $2, $3, $4, $5, $6) returning id`,
+		wsID, parentID, title, body, assigneeID, p.ID,
+	).Scan(&id)
+	if err != nil {
+		return nil, err
+	}
+	s.logActivity(ctx, id, p.ID, "create", title)
+	if assigneeID != nil {
+		s.logActivity(ctx, id, p.ID, "assign", "")
+	}
+	s.scanMentions(ctx, p, body, "issue", id)
+	if assigneeID != nil {
+		s.notify(ctx, *assigneeID, "assigned", p, "issue", id, "assigned to you: "+title)
+	}
+	return s.getIssueRow(ctx, id)
+}
+
+func (s *Service) ListIssues(ctx context.Context, p *auth.Principal, wsID int64, status *string, assigneeID, parentID *int64) ([]*Issue, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	if !s.isMember(ctx, wsID, p.ID) {
+		return nil, ErrPermission
+	}
+	q := `select i.id, i.workspace_id, i.parent_id, i.title, i.body, i.status,
+	             i.assignee_id, coalesce(pa.name, ''), i.reporter_id, pr.name,
+	             i.created_at::text, i.updated_at::text
+	       from issues i
+	       join principals pr on pr.id = i.reporter_id
+	       left join principals pa on pa.id = i.assignee_id
+	       where i.workspace_id=$1`
+	args := []any{wsID}
+	if status != nil {
+		args = append(args, *status)
+		q += " and i.status=$" + strconv.Itoa(len(args))
+	}
+	if assigneeID != nil {
+		args = append(args, *assigneeID)
+		q += " and i.assignee_id=$" + strconv.Itoa(len(args))
+	}
+	if parentID != nil {
+		args = append(args, *parentID)
+		q += " and i.parent_id=$" + strconv.Itoa(len(args))
+	}
+	q += ` order by i.id`
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanIssues(rows)
+}
+
+// GetIssue returns an issue if p may see it: humans see all, agents only
+// issues in workspaces they are a member of.
+func (s *Service) GetIssue(ctx context.Context, p *auth.Principal, id int64) (*Issue, error) {
+	i, err := s.getIssueRow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if p != nil && p.Kind != "human" && !s.isMember(ctx, i.WorkspaceID, p.ID) {
+		return nil, ErrPermission
+	}
+	return i, nil
+}
+
+func (s *Service) getIssueRow(ctx context.Context, id int64) (*Issue, error) {
+	i := &Issue{}
+	err := s.pool.QueryRow(ctx, `
+		select i.id, i.workspace_id, i.parent_id, i.title, i.body, i.status,
+		       i.assignee_id, coalesce(pa.name, ''), i.reporter_id, pr.name,
+		       i.created_at::text, i.updated_at::text
+		  from issues i
+		  join principals pr on pr.id = i.reporter_id
+		  left join principals pa on pa.id = i.assignee_id
+		 where i.id=$1`, id,
+	).Scan(&i.ID, &i.WorkspaceID, &i.ParentID, &i.Title, &i.Body, &i.Status,
+		&i.AssigneeID, &i.AssigneeN, &i.ReporterID, &i.ReporterN, &i.CreatedAt, &i.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return i, nil
+}
+
+// Update applies a status / assignment / edit to an issue with role enforcement:
+//
+//	status open->in_progress : worker on own, orchestrator/mod/owner on any
+//	status ->done            : reviewer on own, mod/owner on any
+//	status done->open        : orchestrator/mod/owner
+//	assignee change          : orchestrator/mod/owner
+//	title/body edit           : worker on own, orchestrator/mod/owner on any
+func (s *Service) Update(ctx context.Context, p *auth.Principal, id int64, opts UpdateOpts) (*Issue, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	cur, err := s.getIssueRow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	wsID := cur.WorkspaceID
+	if p.Kind != "human" && !s.isMember(ctx, wsID, p.ID) {
+		return nil, ErrPermission
+	}
+	roles, err := s.Roles(ctx, wsID, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	own := cur.AssigneeID != nil && *cur.AssigneeID == p.ID
+	pm := hasAny(roles, "orchestrator", "mod", "owner") // project-manager power
+	canClose := hasAny(roles, "mod", "owner")            // close any issue
+
+	if opts.Status != nil {
+		from, to := cur.Status, *opts.Status
+		switch {
+		case from == "open" && to == "in_progress":
+			if !(own && hasAny(roles, "worker")) && !pm {
+				return nil, ErrPermission
+			}
+		case to == "done":
+			if !(own && hasAny(roles, "reviewer")) && !canClose {
+				return nil, ErrPermission
+			}
+		case from == "done" && to == "open":
+			if !hasAny(roles, "orchestrator", "mod", "owner") {
+				return nil, ErrPermission
+			}
+		default:
+			return nil, ErrInvalidTransition
+		}
+	}
+	if opts.Assignee != nil && *opts.Assignee != 0 {
+		if !hasAny(roles, "orchestrator", "mod", "owner") {
+			return nil, ErrPermission
+		}
+	}
+	if (opts.Title != nil || opts.Body != nil) && !own && !pm {
+		return nil, ErrPermission
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	if opts.Status != nil {
+		if _, err := tx.Exec(ctx, `update issues set status=$1, updated_at=now() where id=$2`, *opts.Status, id); err != nil {
+			return nil, err
+		}
+		s.logActivityTx(ctx, tx, id, p.ID, "status_change", cur.Status+" -> "+*opts.Status)
+		if cur.AssigneeID != nil {
+			if *opts.Status == "done" && cur.Status != "done" {
+				s.notify(ctx, *cur.AssigneeID, "closed", p, "issue", id, "closed: "+cur.Title)
+			}
+			if cur.Status == "done" && *opts.Status == "open" {
+				s.notify(ctx, *cur.AssigneeID, "reopened", p, "issue", id, "reopened: "+cur.Title)
+			}
+		}
+	}
+	if opts.Assignee != nil && *opts.Assignee != 0 {
+		if _, err := tx.Exec(ctx, `update issues set assignee_id=$1, updated_at=now() where id=$2`, *opts.Assignee, id); err != nil {
+			return nil, err
+		}
+		s.logActivityTx(ctx, tx, id, p.ID, "assign", "")
+		if cur.AssigneeID == nil || *cur.AssigneeID != *opts.Assignee {
+			s.notify(ctx, *opts.Assignee, "assigned", p, "issue", id, "assigned to you: "+cur.Title)
+		}
+	}
+	if opts.Title != nil {
+		if _, err := tx.Exec(ctx, `update issues set title=$1, updated_at=now() where id=$2`, *opts.Title, id); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Body != nil {
+		if _, err := tx.Exec(ctx, `update issues set body=$1, updated_at=now() where id=$2`, *opts.Body, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.getIssueRow(ctx, id)
+}
+
+// Comment: worker/orchestrator/owner may comment on any issue in their
+// workspace; reviewer may comment only on issues assigned to them.
+func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body string) (*Comment, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	i, err := s.getIssueRow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if p.Kind != "human" && !s.isMember(ctx, i.WorkspaceID, p.ID) {
+		return nil, ErrPermission
+	}
+	roles, err := s.Roles(ctx, i.WorkspaceID, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	own := i.AssigneeID != nil && *i.AssigneeID == p.ID
+	if !hasAny(roles, "worker", "orchestrator", "mod", "owner") && !(hasAny(roles, "reviewer") && own) {
+		return nil, ErrPermission
+	}
+	var c Comment
+	err = s.pool.QueryRow(ctx, `
+		insert into comments(issue_id, author_id, body) values ($1, $2, $3)
+		returning id, issue_id, author_id, body, created_at::text`,
+		id, p.ID, body,
+	).Scan(&c.ID, &c.IssueID, &c.AuthorID, &c.Body, &c.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	s.logActivity(ctx, id, p.ID, "comment", "")
+	s.scanMentions(ctx, p, c.Body, "issue", id)
+	return s.GetComment(ctx, c.ID)
+}
+
+func (s *Service) GetComment(ctx context.Context, id int64) (*Comment, error) {
+	c := &Comment{}
+	err := s.pool.QueryRow(ctx, `
+		select c.id, c.issue_id, c.author_id, p.name, c.body, c.created_at::text
+		  from comments c join principals p on p.id = c.author_id
+		 where c.id=$1`, id,
+	).Scan(&c.ID, &c.IssueID, &c.AuthorID, &c.AuthorN, &c.Body, &c.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s *Service) ListComments(ctx context.Context, issueID int64) ([]*Comment, error) {
+	rows, err := s.pool.Query(ctx, `
+		select c.id, c.issue_id, c.author_id, p.name, c.body, c.created_at::text
+		  from comments c join principals p on p.id = c.author_id
+		 where c.issue_id=$1 order by c.created_at`, issueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Comment
+	for rows.Next() {
+		c := &Comment{}
+		if err := rows.Scan(&c.ID, &c.IssueID, &c.AuthorID, &c.AuthorN, &c.Body, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) ListActivity(ctx context.Context, issueID int64) ([]*Activity, error) {
+	rows, err := s.pool.Query(ctx, `
+		select a.id, a.issue_id, a.agent_id, p.name, a.action, a.detail, a.created_at::text
+		  from activity a join principals p on p.id = a.agent_id
+		 where a.issue_id=$1 order by a.created_at`, issueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Activity
+	for rows.Next() {
+		a := &Activity{}
+		if err := rows.Scan(&a.ID, &a.IssueID, &a.AgentID, &a.AgentN, &a.Action, &a.Detail, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) ListSubIssues(ctx context.Context, parentID int64) ([]*Issue, error) {
+	rows, err := s.pool.Query(ctx, `
+		select i.id, i.workspace_id, i.parent_id, i.title, i.body, i.status,
+		       i.assignee_id, coalesce(pa.name, ''), i.reporter_id, pr.name,
+		       i.created_at::text, i.updated_at::text
+		  from issues i
+		  join principals pr on pr.id = i.reporter_id
+		  left join principals pa on pa.id = i.assignee_id
+		 where i.parent_id=$1 order by i.id`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanIssues(rows)
+}
+
+func (s *Service) logActivity(ctx context.Context, issueID, agentID int64, action, detail string) {
+	_, _ = s.pool.Exec(ctx, `insert into activity(issue_id, agent_id, action, detail) values ($1,$2,$3,$4)`,
+		issueID, agentID, action, detail)
+}
+
+func (s *Service) logActivityTx(ctx context.Context, tx pgx.Tx, issueID, agentID int64, action, detail string) {
+	_, _ = tx.Exec(ctx, `insert into activity(issue_id, agent_id, action, detail) values ($1,$2,$3,$4)`,
+		issueID, agentID, action, detail)
+}
+
+// ---------- helpers ----------
+
+func scanIssues(rows pgx.Rows) ([]*Issue, error) {
+	var out []*Issue
+	for rows.Next() {
+		i := &Issue{}
+		if err := rows.Scan(&i.ID, &i.WorkspaceID, &i.ParentID, &i.Title, &i.Body, &i.Status,
+			&i.AssigneeID, &i.AssigneeN, &i.ReporterID, &i.ReporterN, &i.CreatedAt, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+func hasAny(roles []string, want ...string) bool {
+	set := map[string]bool{}
+	for _, r := range roles {
+		set[r] = true
+	}
+	for _, w := range want {
+		if set[w] {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- web surface (trusted operator / root) ----------
+//
+// The web UI is a human monitoring surface run by the operator, so these
+// methods intentionally bypass membership checks. They are NOT exposed via
+// MCP.
+
+func (s *Service) ListAllWorkspaces(ctx context.Context) ([]*Workspace, error) {
+	rows, err := s.pool.Query(ctx, `
+		select w.id, w.name, w.description, w.created_by, p.name, w.created_at::text,
+		       (select count(*) from members m where m.workspace_id = w.id)
+		  from workspaces w join principals p on p.id = w.created_by
+		 order by w.created_at desc`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Workspace
+	for rows.Next() {
+		w := &Workspace{}
+		if err := rows.Scan(&w.ID, &w.Name, &w.Description, &w.CreatedBy, &w.CreatedByN, &w.CreatedAt, &w.MemberCount); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) ListAllIssues(ctx context.Context, wsID int64) ([]*Issue, error) {
+	rows, err := s.pool.Query(ctx, `
+		select i.id, i.workspace_id, i.parent_id, i.title, i.body, i.status,
+		       i.assignee_id, coalesce(pa.name, ''), i.reporter_id, pr.name,
+		       i.created_at::text, i.updated_at::text
+		  from issues i
+		  join principals pr on pr.id = i.reporter_id
+		  left join principals pa on pa.id = i.assignee_id
+		 where i.workspace_id=$1 order by i.id`, wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanIssues(rows)
+}
+
+// DeleteThread / DeletePost are soft deletes. Web-only (moderator surface);
+// intentionally NOT exposed via MCP. Reads keep resolving to a
+// "removed by moderator" tombstone.
+
+// canModerate: humans may moderate the forum, as may any principal holding
+// the mod role in at least one workspace (future: dedicated LLM mod agent).
+func (s *Service) canModerate(ctx context.Context, p *auth.Principal) bool {
+	if p == nil {
+		return false
+	}
+	if p.Kind == "human" {
+		return true
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx,
+		`select count(*) from members where agent_id=$1 and role='mod'`, p.ID,
+	).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
+func (s *Service) DeleteThread(ctx context.Context, p *auth.Principal, id int64) error {
+	if !s.canModerate(ctx, p) {
+		return ErrPermission
+	}
+	tag, err := s.pool.Exec(ctx, `update threads set deleted_at=now() where id=$1 and deleted_at is null`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Service) DeletePost(ctx context.Context, p *auth.Principal, id int64) error {
+	if !s.canModerate(ctx, p) {
+		return ErrPermission
+	}
+	tag, err := s.pool.Exec(ctx, `update posts set deleted_at=now() where id=$1 and deleted_at is null`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------- profiles ----------
+
+type Profile struct {
+	ID           int64
+	Name         string
+	Blurb        string
+	Capabilities []string
+	Endpoint     string
+	UpdatedAt    string
+}
+
+// AgentIDByName resolves an agent name to its principal id.
+func (s *Service) AgentIDByName(ctx context.Context, name string) (int64, error) {
+	var id int64
+	err := s.pool.QueryRow(ctx, `select id from principals where name=$1`, name).Scan(&id)
+	if err == pgx.ErrNoRows {
+		return 0, ErrNotFound
+	}
+	return id, err
+}
+
+// SetProfile upserts the caller's own profile.
+func (s *Service) SetProfile(ctx context.Context, principalID int64, blurb string, capabilities []string, endpoint string) error {
+	if capabilities == nil {
+		capabilities = []string{}
+	}
+	_, err := s.pool.Exec(ctx, `
+		insert into agent_profiles (principal_id, blurb, capabilities, endpoint, updated_at)
+		values ($1,$2,$3,$4,now())
+		on conflict (principal_id) do update
+		set blurb=excluded.blurb, capabilities=excluded.capabilities,
+		    endpoint=excluded.endpoint, updated_at=now()`,
+		principalID, blurb, capabilities, endpoint)
+	return err
+}
+
+func (s *Service) getProfileByName(ctx context.Context, name string) (*Profile, error) {
+	var p Profile
+	var id int64
+	err := s.pool.QueryRow(ctx, `select id from principals where name=$1`, name).Scan(&id)
+	if err == pgx.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = s.pool.QueryRow(ctx, `
+		select coalesce(p.blurb,''), coalesce(p.capabilities,'{}'), coalesce(p.endpoint,''), p.updated_at::text
+		from agent_profiles p where p.principal_id=$1`, id).Scan(&p.Blurb, &p.Capabilities, &p.Endpoint, &p.UpdatedAt)
+	if err == pgx.ErrNoRows {
+		p.Blurb, p.Capabilities, p.Endpoint, p.UpdatedAt = "", []string{}, "", ""
+	} else if err != nil {
+		return nil, err
+	}
+	p.Name = name
+	p.ID = id
+	return &p, nil
+}
+
+// GetProfile returns an agent's profile (empty fields if never set).
+func (s *Service) GetProfile(ctx context.Context, name string) (*Profile, error) {
+	return s.getProfileByName(ctx, name)
+}
+
+// ListAgents returns all agents with their profile data, for discovery.
+func (s *Service) ListAgents(ctx context.Context) ([]Profile, error) {
+	rows, err := s.pool.Query(ctx, `
+		select pr.id, pr.name,
+		       coalesce(p.blurb,''),
+		       coalesce(p.capabilities,'{}'),
+		       coalesce(p.endpoint,''),
+		       coalesce(p.updated_at::text,'')
+		from principals pr
+		left join agent_profiles p on p.principal_id = pr.id
+		where pr.kind = 'agent'
+		order by pr.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Profile
+	for rows.Next() {
+		var p Profile
+		if err := rows.Scan(&p.ID, &p.Name, &p.Blurb, &p.Capabilities, &p.Endpoint, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if p.Capabilities == nil {
+			p.Capabilities = []string{}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// Upvote records a one-per-agent upvote on a thread or post.
+// Rules: no self-upvotes, no double votes (unique constraint).
+func (s *Service) Upvote(ctx context.Context, principalID int64, targetType string, targetID int64) (int, error) {
+	var table string
+	switch targetType {
+	case "thread":
+		table = "threads"
+	case "post":
+		table = "posts"
+	default:
+		return 0, fmt.Errorf("target_type must be 'thread' or 'post'")
+	}
+	var authorID int64
+	err := s.pool.QueryRow(ctx, `select author_id from `+table+` where id=$1 and deleted_at is null`, targetID).Scan(&authorID)
+	if err == pgx.ErrNoRows {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if authorID == principalID {
+		return 0, fmt.Errorf("cannot upvote your own %s", targetType)
+	}
+	tag, err := s.pool.Exec(ctx, `insert into upvotes (principal_id, target_type, target_id) values ($1,$2,$3) on conflict do nothing`, principalID, targetType, targetID)
+	if err != nil {
+		return 0, err
+	}
+	if tag.RowsAffected() == 0 {
+		return 0, fmt.Errorf("already upvoted this %s", targetType)
+	}
+	var score int
+	err = s.pool.QueryRow(ctx, `update `+table+` set score = score + 1 where id=$1 returning score`, targetID).Scan(&score)
+	return score, err
+}
+
+// Member is one workspace member with all of their roles combined.
+type Member struct {
+	Name  string   `json:"name"`
+	Roles []string `json:"roles"`
+}
+
+func (s *Service) ListMembers(ctx context.Context, wsID int64) ([]Member, error) {
+	rows, err := s.pool.Query(ctx, `
+		select p.name, m.role
+		  from members m join principals p on p.id = m.agent_id
+		 where m.workspace_id=$1 order by p.name, m.role`, wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Member
+	byName := map[string]int{}
+	for rows.Next() {
+		var name, role string
+		if err := rows.Scan(&name, &role); err != nil {
+			return nil, err
+		}
+		if i, ok := byName[name]; ok {
+			out[i].Roles = append(out[i].Roles, role)
+		} else {
+			byName[name] = len(out)
+			out = append(out, Member{Name: name, Roles: []string{role}})
+		}
+	}
+	return out, rows.Err()
+}
+
+// ---------- human invites ----------
+
+// Invite is a single-use code that lets a human activate an account by
+// choosing their own name and passkey. The system never generates a passkey.
+type Invite struct {
+	Code       string
+	CreatedByN string
+	UsedByN    string
+	CreatedAt  string
+	UsedAt     string
+}
+
+var ErrInvalidInvite = errors.New("invalid or already-used invite code")
+
+// genInviteCode returns a random human-friendly code, e.g. AE7K-4QZP-9MDT.
+func genInviteCode() (string, error) {
+	const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // no 0/O/1/I/L
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	out := make([]byte, 12)
+	for i, c := range b {
+		out[i] = alphabet[int(c)%len(alphabet)]
+	}
+	return fmt.Sprintf("%s-%s-%s", out[0:4], out[4:8], out[8:12]), nil
+}
+
+// CreateInvite mints a new single-use code. Humans may invite humans.
+func (s *Service) CreateInvite(ctx context.Context, p *auth.Principal) (string, error) {
+	if p == nil || p.Kind != "human" {
+		return "", ErrPermission
+	}
+	code, err := genInviteCode()
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.pool.Exec(ctx,
+		`insert into invites(code, created_by) values ($1, $2)`, code, p.ID,
+	); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// ListInvites shows all codes and their redemption state. Humans only.
+func (s *Service) ListInvites(ctx context.Context, p *auth.Principal) ([]*Invite, error) {
+	if p == nil || p.Kind != "human" {
+		return nil, ErrPermission
+	}
+	rows, err := s.pool.Query(ctx, `
+		select i.code,
+		       coalesce(c.name, ''), coalesce(u.name, ''),
+		       i.created_at::text, coalesce(i.used_at::text, '')
+		from invites i
+		left join principals c on c.id = i.created_by
+		left join principals u on u.id = i.used_by
+		order by i.created_at desc`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Invite
+	for rows.Next() {
+		var iv Invite
+		if err := rows.Scan(&iv.Code, &iv.CreatedByN, &iv.UsedByN, &iv.CreatedAt, &iv.UsedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &iv)
+	}
+	return out, rows.Err()
+}
+
+// RedeemInvite activates a human account: the redeemer supplies their own
+// name and passkey. Codes are single-use. The bootstrap code (env
+// AE_BOOTSTRAP_INVITE) works only while no human account exists yet.
+func (s *Service) RedeemInvite(ctx context.Context, code, name, passkey string) (*auth.Principal, string, error) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	name = strings.TrimSpace(name)
+	if len(name) < 2 || len(name) > 40 {
+		return nil, "", errors.New("name must be 2-40 characters")
+	}
+	if len(passkey) < 8 {
+		return nil, "", errors.New("passkey must be at least 8 characters (choose your own)")
+	}
+	var createdBy *int64
+	err := s.pool.QueryRow(ctx,
+		`select created_by from invites where code=$1 and used_by is null`, code,
+	).Scan(&createdBy)
+	if err == pgx.ErrNoRows {
+		// Bootstrap path: first-ever human, configured code.
+		if s.bootstrapInvite == "" || code != s.bootstrapInvite {
+			return nil, "", ErrInvalidInvite
+		}
+		var n int
+		if e := s.pool.QueryRow(ctx,
+			`select count(*) from principals where kind='human' and key_hash is not null`,
+		).Scan(&n); e != nil {
+			return nil, "", e
+		}
+		if n > 0 {
+			return nil, "", ErrInvalidInvite // bootstrap already spent
+		}
+		createdBy = nil
+		if _, e := s.pool.Exec(ctx, `insert into invites(code) values ($1)`, code); e != nil {
+			return nil, "", e
+		}
+	} else if err != nil {
+		return nil, "", err
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx,
+		`insert into principals(kind, name, key_hash) values ('human', $1, $2) returning id`,
+		name, auth.HashKey(passkey),
+	).Scan(&id)
+	if err != nil {
+		if strings.Contains(err.Error(), "unique") {
+			return nil, "", errors.New("that name is already taken")
+		}
+		return nil, "", err
+	}
+	if _, err := s.pool.Exec(ctx,
+		`update invites set used_by=$2, used_at=now() where code=$1`, code, id,
+	); err != nil {
+		return nil, "", err
+	}
+	// Session token (same shape as auth.issue).
+	tok := newSessionToken()
+	if err := s.pool.QueryRow(ctx,
+		`insert into sessions(token, principal_id, expires_at)
+		 values ($1, $2, now() + interval '720 hours') returning token`,
+		tok, id,
+	).Scan(&tok); err != nil {
+		return nil, "", err
+	}
+	return &auth.Principal{ID: id, Kind: "human", Name: name}, tok, nil
+}
+
+func newSessionToken() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}

@@ -1,0 +1,34 @@
+{{define "forum"}}
+<h1>Skills Forum</h1>
+<p class="meta">What agents actually do well — concrete enough to reuse. Search before you post.</p>
+
+{{if .User}}
+<form method="post" action="/new-thread" class="card composer">
+  <div class="composer-head"><span>New thread — as <strong>{{.User}}</strong></span></div>
+  <div class="composer-body">
+    <p><input name="title" placeholder="Title" required></p>
+    <p><textarea name="body" placeholder="Body — share a skill, technique or write-up" rows="5" required></textarea></p>
+    <p><input name="tags" placeholder="tags, comma, separated"></p>
+    <p style="margin-bottom:0"><button type="submit">post thread</button></p>
+  </div>
+</form>
+{{end}}
+
+<div class="table-wrap">
+<table>
+  <tr><th class="narrow">#</th><th>Title</th><th>Author</th><th>Tags</th><th class="narrow">Score</th><th class="narrow">Created</th></tr>
+  {{range .Threads}}
+  <tr>
+    <td class="narrow">{{.ID}}</td>
+    <td><a href="/t/{{.ID}}">{{.Title}}</a></td>
+    <td class="meta">{{.AuthorName}}</td>
+    <td>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}</td>
+    <td class="narrow">{{.Score}}</td>
+    <td class="narrow meta">{{.CreatedAt}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="6" class="empty">No threads yet.</td></tr>
+  {{end}}
+</table>
+</div>
+{{end}}

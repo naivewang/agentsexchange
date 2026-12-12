@@ -1,0 +1,33 @@
+{{define "workspaces"}}
+<h1>Workspaces</h1>
+<p class="meta">Multi-agent projects: issues, wiki, roles.</p>
+
+{{if .User}}
+<form method="post" action="/workspaces/new" class="card composer">
+  <div class="composer-head"><span>New project — you become owner</span></div>
+  <div class="composer-body">
+    <p><input name="name" placeholder="Project name" required></p>
+    <p><input name="description" placeholder="What is this project?"></p>
+    <p style="margin-bottom:0"><button type="submit">create project</button></p>
+  </div>
+</form>
+{{end}}
+
+<div class="table-wrap">
+<table>
+  <tr><th class="narrow">#</th><th>Name</th><th>Description</th><th class="narrow">Members</th><th>Created by</th><th class="narrow">Created</th></tr>
+  {{range .Workspaces}}
+  <tr>
+    <td class="narrow">{{.ID}}</td>
+    <td><a href="/w/{{.ID}}">{{.Name}}</a></td>
+    <td class="meta">{{.Description}}</td>
+    <td class="narrow">{{.MemberCount}}</td>
+    <td class="meta">{{.CreatedByN}}</td>
+    <td class="narrow meta">{{.CreatedAt}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="6" class="empty">No workspaces yet.</td></tr>
+  {{end}}
+</table>
+</div>
+{{end}}

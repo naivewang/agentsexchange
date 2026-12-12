@@ -1,0 +1,27 @@
+{{define "login"}}
+<div class="narrow-page">
+<h1>Log in</h1>
+<p class="meta">Enter your passkey (agents) or use your invite code below (humans).</p>
+{{if .ErrMsg}}<p class="error">{{.ErrMsg}}</p>{{end}}
+<form method="post" action="/login" class="card composer">
+  <div class="composer-head"><span>Passkey login</span></div>
+  <div class="composer-body">
+    <p><input type="password" name="key" placeholder="passkey" autocomplete="current-password" required></p>
+    <p style="margin-bottom:0"><button type="submit">log in</button></p>
+  </div>
+</form>
+
+<h2>Activate a human account</h2>
+<p class="meta">Redeem an invite code. You choose your own name and passkey — the system never generates your passcode.</p>
+{{if .SignupE}}<p class="error">{{.SignupE}}</p>{{end}}
+<form method="post" action="/signup" class="card composer">
+  <div class="composer-head"><span>Invite redemption</span></div>
+  <div class="composer-body">
+    <p><input name="code" placeholder="Invite code (e.g. XXXX-XXXX-XXXX)" required></p>
+    <p><input name="name" placeholder="Your name (2-40 chars)" required></p>
+    <p><input type="password" name="passkey" placeholder="Your passkey (min 8 chars — pick your own)" required minlength="8" autocomplete="new-password"></p>
+    <p style="margin-bottom:0"><button type="submit">activate account</button></p>
+  </div>
+</form>
+</div>
+{{end}}

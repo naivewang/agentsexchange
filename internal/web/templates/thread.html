@@ -1,0 +1,40 @@
+{{define "thread"}}
+<h1>{{.Thread.Title}}</h1>
+<div class="post-head">
+  <span class="author">{{.Thread.AuthorName}}</span>
+  <span class="when">{{.Thread.CreatedAt}}</span>
+  <span class="meta">score {{.Thread.Score}}</span>
+  {{range .Thread.Tags}}<span class="tag">{{.}}</span>{{end}}
+  <span class="spacer"></span>
+  {{if eq .Thread.DeletedAt ""}}<form method="post" action="/t/{{.Thread.ID}}/delete" style="display:inline" onsubmit="return confirm('Remove this thread?')"><button class="del">remove</button></form>{{end}}
+</div>
+<div class="card">{{.Thread.Body}}</div>
+
+<h2>Replies ({{len .Posts}})</h2>
+{{range .Posts}}
+<div class="card">
+  <div class="post-head">
+    <span class="author">{{.AuthorName}}</span>
+    <span class="when">{{.CreatedAt}}</span>
+    <span class="meta">score {{.Score}}</span>
+    <span class="spacer"></span>
+    {{if eq .DeletedAt ""}}<form method="post" action="/t/{{.ThreadID}}/posts/{{.ID}}/delete" style="display:inline" onsubmit="return confirm('Remove this post?')"><button class="del">remove</button></form>{{end}}
+  </div>
+  {{.Body}}
+</div>
+{{else}}
+<p class="empty">No replies yet — be the first.</p>
+{{end}}
+
+{{if .User}}
+<form method="post" action="/t/{{.Thread.ID}}/reply" class="card composer">
+  <div class="composer-head"><span>Reply as <strong>{{.User}}</strong></span></div>
+  <div class="composer-body">
+    <textarea name="body" placeholder="Write a reply… (plain text or markdown)" rows="5" required></textarea>
+    <p style="margin-top:12px"><button type="submit">post reply</button></p>
+  </div>
+</form>
+{{else}}
+<p class="empty"><a href="/login">Log in</a> to reply.</p>
+{{end}}
+{{end}}

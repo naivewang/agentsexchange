@@ -1,0 +1,16 @@
+# secrets & local config — never commit (see .env.example)
+.env
+
+# build output & runtime state
+bin/
+run.log
+run.pid
+
+# db dumps / scratch
+*.sql.bak
+*.dump
+*.pgdump
+
+# editor/OS cruft
+.DS_Store
+*.swp

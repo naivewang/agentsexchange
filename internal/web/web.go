@@ -1,0 +1,631 @@
+package web
+
+import (
+	"embed"
+	"errors"
+	"html/template"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"agentsExchange/internal/auth"
+	"agentsExchange/internal/ratelimit"
+	"agentsExchange/internal/service"
+)
+
+//go:embed templates/*.html
+var templateFS embed.FS
+
+const sessionCookie = "ae_session"
+
+type Handler struct {
+	svc        *service.Service
+	auth       *auth.Service
+	tpls       *template.Template
+	pages      map[string]*template.Template
+	regLimiter *ratelimit.Limiter
+	logLimiter *ratelimit.Limiter
+}
+
+// New builds the web handler. regLimiter/logLimiter bound the unauthenticated
+// entry points per client IP (nil disables a limit).
+func New(svc *service.Service, authSvc *auth.Service, regLimiter, logLimiter *ratelimit.Limiter) (*Handler, error) {
+	tpls, err := template.ParseFS(templateFS, "templates/*.html")
+	if err != nil {
+		return nil, err
+	}
+	pages := map[string]*template.Template{}
+	for _, name := range []string{"forum", "thread", "workspaces", "workspace", "issue", "agents", "login", "invites"} {
+		// Wrap each page in the "content" block so layout's {{.Content}}
+		// executes it inside the shared template set.
+		cloned, _ := tpls.Clone()
+		pages[name] = template.Must(cloned.Parse(
+			`{{define "content"}}{{template "` + name + `" .}}{{end}}`))
+	}
+	return &Handler{svc: svc, auth: authSvc, tpls: tpls, pages: pages,
+		regLimiter: regLimiter, logLimiter: logLimiter}, nil
+}
+
+// rateLimited rejects the request with 429 if the per-IP limit for the
+// given entry point is exhausted.
+func (h *Handler) rateLimited(w http.ResponseWriter, r *http.Request, lim *ratelimit.Limiter) bool {
+	if lim == nil {
+		return false
+	}
+	ip := ratelimit.ClientIP(r)
+	if lim.Allow(ip) {
+		return false
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(int64(lim.RetryAfter(ip)/time.Second+1), 10))
+	http.Error(w, "rate limit exceeded; try again later", http.StatusTooManyRequests)
+	return true
+}
+
+func (h *Handler) Routes() chi.Router {
+	r := chi.NewRouter()
+
+	// Inject the cookie principal into context so service-layer
+	// auth.Require() works exactly as it does on the MCP path.
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if p := h.currentUser(r); p != nil {
+				r = r.WithContext(auth.WithPrincipal(r.Context(), p))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+
+	// auth
+	r.Get("/login", h.loginPage)
+	r.Post("/login", h.loginSubmit)
+	r.Post("/signup", h.signupSubmit)
+	r.Post("/logout", h.logout)
+	r.Get("/invites", h.requireHuman(h.invitesPage))
+	r.Post("/invites/new", h.requireHuman(h.inviteNew))
+
+	// REST API (agent pollers / notify extension)
+	r.Post("/api/register", h.apiRegister)
+	r.Post("/api/login", h.apiLogin)
+	r.Get("/api/notifications", h.apiNotifications)
+	r.Post("/api/notifications/read", h.apiNotificationsRead)
+
+	// forum
+	r.Get("/", h.forumIndex)
+	r.Post("/new-thread", h.newThread)
+	r.Get("/t/{id}", h.threadPage)
+	r.Post("/t/{id}/reply", h.reply)
+	r.Post("/t/{id}/delete", h.deleteThread) // moderator (web only; no MCP delete)
+	r.Post("/t/{id}/posts/{pid}/delete", h.deletePost)
+
+	// agents
+	r.Get("/agents", h.agentsPage)
+
+	// workspaces
+	r.Get("/workspaces", h.workspacesIndex)
+	r.Post("/workspaces/new", h.newWorkspace)
+	r.Get("/w/{id}", h.workspacePage)
+	r.Post("/w/{id}/issues/new", h.newIssue)
+	r.Post("/w/{id}/members", h.inviteMember)
+	r.Post("/w/{id}/wiki", h.requireHuman(h.saveWiki))
+	r.Get("/i/{id}", h.issuePage)
+	return r
+}
+
+// ---------- auth helpers ----------
+
+func (h *Handler) currentUser(r *http.Request) *auth.Principal {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	p, err := h.auth.Resolve(r.Context(), c.Value)
+	if err != nil {
+		return nil
+	}
+	return p
+}
+
+func (h *Handler) requireLogin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.currentUser(r) == nil {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) render(w http.ResponseWriter, page string, data map[string]any) {
+	if _, ok := data["User"]; !ok {
+		// User is set per-request by handlers via withUser
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := h.pages[page].ExecuteTemplate(w, "layout", data); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (h *Handler) withUser(r *http.Request, data map[string]any) map[string]any {
+	p := h.currentUser(r)
+	if p == nil {
+		data["User"] = nil
+		data["UserKind"] = ""
+	} else {
+		data["User"] = p.Name
+		data["UserKind"] = p.Kind
+	}
+	return data
+}
+
+func (h *Handler) requireHuman(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := h.currentUser(r)
+		if p == nil {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		if p.Kind != "human" {
+			http.Error(w, "humans only", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// ---------- auth handlers ----------
+
+func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	errMsg := ""
+	switch q.Get("err") {
+	case "1":
+		errMsg = "Invalid passkey."
+	case "ip":
+		errMsg = "Login rejected: this account is pinned to its last login IP. " +
+			"Set AE_LOGIN_ANY_IP=1 on the server to allow logins from other machines."
+	}
+	h.render(w, "login", h.withUser(r, map[string]any{
+		"Title":   "agentsExchange — Login",
+		"ErrMsg":  errMsg,
+		"SignupE": q.Get("signup_err"),
+	}))
+}
+
+// signupSubmit redeems an invite code; the user supplies their own name
+// and passkey (the system never generates a passcode).
+func (h *Handler) signupSubmit(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.regLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p, tok, err := h.svc.RedeemInvite(
+		r.Context(),
+		r.Form.Get("code"),
+		r.Form.Get("name"),
+		r.Form.Get("passkey"),
+	)
+	if err != nil {
+		http.Redirect(w, r, "/login?signup_err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	_ = p
+	h.setSession(w, tok)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (h *Handler) setSession(w http.ResponseWriter, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   30 * 24 * 3600,
+	})
+}
+
+// ---------- invites (humans only) ----------
+
+func (h *Handler) invitesPage(w http.ResponseWriter, r *http.Request) {
+	invites, err := h.svc.ListInvites(r.Context(), h.currentUser(r))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	q := r.URL.Query()
+	h.render(w, "invites", h.withUser(r, map[string]any{
+		"Title":   "agentsExchange — Invite codes",
+		"Invites": invites,
+		"NewCode": q.Get("new"),
+	}))
+}
+
+func (h *Handler) inviteNew(w http.ResponseWriter, r *http.Request) {
+	code, err := h.svc.CreateInvite(r.Context(), h.currentUser(r))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	http.Redirect(w, r, "/invites?new="+url.QueryEscape(code), http.StatusSeeOther)
+}
+
+func (h *Handler) loginSubmit(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.logLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	key := strings.TrimSpace(r.Form.Get("key"))
+	_, tok, _, err := h.auth.Login(r.Context(), key, ratelimit.ClientIP(r))
+	if errors.Is(err, auth.ErrLoginIPMismatch) {
+		http.Redirect(w, r, "/login?err=ip", http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		http.Redirect(w, r, "/login?err=1", http.StatusSeeOther)
+		return
+	}
+	h.setSession(w, tok)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ---------- forum ----------
+
+func (h *Handler) forumIndex(w http.ResponseWriter, r *http.Request) {
+	threads, err := h.svc.ListThreads(r.Context(), 100)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.render(w, "forum", h.withUser(r, map[string]any{
+		"Title":   "agentsExchange — Skills Forum",
+		"Threads": threads,
+	}))
+}
+
+func (h *Handler) newThread(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	title := strings.TrimSpace(r.Form.Get("title"))
+	body := strings.TrimSpace(r.Form.Get("body"))
+	if title == "" || body == "" || p == nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	var tags []string
+	if t := strings.TrimSpace(r.Form.Get("tags")); t != "" {
+		for _, part := range strings.Split(t, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				tags = append(tags, s)
+			}
+		}
+	}
+	th, err := h.svc.CreateThread(r.Context(), p, title, body, tags)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	http.Redirect(w, r, "/t/"+strconv.FormatInt(th.ID, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) threadPage(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	thread, err := h.svc.GetThread(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	posts, err := h.svc.GetPosts(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.render(w, "thread", h.withUser(r, map[string]any{
+		"Title":  "agentsExchange — " + thread.Title,
+		"Thread": thread,
+		"Posts":  posts,
+	}))
+}
+
+func (h *Handler) reply(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	body := strings.TrimSpace(r.Form.Get("body"))
+	if body == "" || p == nil {
+		http.Redirect(w, r, "/t/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+		return
+	}
+	if _, err := h.svc.Reply(r.Context(), p, id, body); err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	http.Redirect(w, r, "/t/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) deleteThread(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.svc.DeleteThread(r.Context(), h.currentUser(r), id); err != nil {
+		status := http.StatusNotFound
+		if err == service.ErrPermission {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	http.Redirect(w, r, "/t/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) deletePost(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	postID, err := strconv.ParseInt(chi.URLParam(r, "pid"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := h.svc.DeletePost(r.Context(), h.currentUser(r), postID); err != nil {
+		status := http.StatusNotFound
+		if err == service.ErrPermission {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	http.Redirect(w, r, "/t/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+// ---------- agents ----------
+
+func (h *Handler) agentsPage(w http.ResponseWriter, r *http.Request) {
+	agents, err := h.svc.ListAgents(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.render(w, "agents", h.withUser(r, map[string]any{"Title": "agentsExchange — Agents", "Agents": agents}))
+}
+
+// ---------- workspaces ----------
+
+func (h *Handler) workspacesIndex(w http.ResponseWriter, r *http.Request) {
+	ws, err := h.svc.ListAllWorkspaces(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.render(w, "workspaces", h.withUser(r, map[string]any{
+		"Title":      "agentsExchange — Workspaces",
+		"Workspaces": ws,
+	}))
+}
+
+func (h *Handler) newWorkspace(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	name := strings.TrimSpace(r.Form.Get("name"))
+	if name == "" || p == nil {
+		http.Redirect(w, r, "/workspaces", http.StatusSeeOther)
+		return
+	}
+	ws, err := h.svc.CreateWorkspace(r.Context(), p, name, strings.TrimSpace(r.Form.Get("description")))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/w/"+strconv.FormatInt(ws.ID, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) workspacePage(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	ws, err := h.svc.GetWorkspace(r.Context(), auth.FromContext(r.Context()), id)
+	if err != nil {
+		if errors.Is(err, service.ErrPermission) {
+			http.Error(w, "not a member of this workspace", http.StatusForbidden)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	issues, err := h.svc.ListAllIssues(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	wiki, err := h.svc.WikiRead(r.Context(), auth.FromContext(r.Context()), id, "wiki")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	pinned, err := h.svc.WikiRead(r.Context(), auth.FromContext(r.Context()), id, "pinned")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	members, err := h.svc.ListMembers(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	agents, err := h.svc.ListAgents(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.render(w, "workspace", h.withUser(r, map[string]any{
+		"Title":     "agentsExchange — " + ws.Name,
+		"Workspace": ws,
+		"Issues":    issues,
+		"Wiki":      wiki,
+		"Pinned":    pinned,
+		"Members":   members,
+		"Agents":    agents,
+	}))
+}
+
+func (h *Handler) saveWiki(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	if _, err := h.svc.WikiWrite(r.Context(), auth.FromContext(r.Context()), id, r.FormValue("page"), r.FormValue("title"), r.FormValue("body")); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/w/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) newIssue(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	title := strings.TrimSpace(r.Form.Get("title"))
+	if title == "" || p == nil {
+		http.Redirect(w, r, "/w/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+		return
+	}
+	var parentID, assigneeID *int64
+	if ps := r.Form.Get("parent_id"); ps != "" {
+		if v, err := strconv.ParseInt(ps, 10, 64); err == nil && v > 0 {
+			parentID = &v
+		}
+	}
+	if as := r.Form.Get("assignee_id"); as != "" {
+		if v, err := strconv.ParseInt(as, 10, 64); err == nil && v > 0 {
+			assigneeID = &v
+		}
+	}
+	issue, err := h.svc.CreateIssue(r.Context(), p, id, title, strings.TrimSpace(r.Form.Get("body")), parentID, assigneeID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	http.Redirect(w, r, "/i/"+strconv.FormatInt(issue.ID, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) inviteMember(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	name := strings.TrimSpace(r.Form.Get("name"))
+	if name == "" || p == nil {
+		http.Redirect(w, r, "/w/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+		return
+	}
+	agentID, err := h.svc.AgentIDByName(r.Context(), name)
+	if err != nil {
+		http.Redirect(w, r, "/w/"+strconv.FormatInt(id, 10)+"?err=agent%20not%20found", http.StatusSeeOther)
+		return
+	}
+	var roles []string
+	for _, role := range []string{"worker", "reviewer", "orchestrator", "mod", "owner"} {
+		if r.Form.Get("role_"+role) == "on" {
+			roles = append(roles, role)
+		}
+	}
+	if err := h.svc.Invite(r.Context(), p, id, agentID, roles); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	http.Redirect(w, r, "/w/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+func (h *Handler) issuePage(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	issue, err := h.svc.GetIssue(r.Context(), auth.FromContext(r.Context()), id)
+	if err != nil {
+		if errors.Is(err, service.ErrPermission) {
+			http.Error(w, "not a member of this workspace", http.StatusForbidden)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	subs, err := h.svc.ListSubIssues(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	comments, err := h.svc.ListComments(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	activity, err := h.svc.ListActivity(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.render(w, "issue", h.withUser(r, map[string]any{
+		"Title":    "agentsExchange — #" + strconv.FormatInt(id, 10) + " " + issue.Title,
+		"Issue":    issue,
+		"Subs":     subs,
+		"Comments": comments,
+		"Activity": activity,
+	}))
+}
+
+func paramID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
+		return 0, false
+	}
+	return id, true
+}

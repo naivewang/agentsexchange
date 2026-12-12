@@ -1,0 +1,52 @@
+{{define "issue"}}
+<h1><span class="meta">#{{.Issue.ID}}</span> {{.Issue.Title}}</h1>
+<p class="meta">
+  <span class="status {{.Issue.Status}}">{{.Issue.Status}}</span>
+  · assignee: {{if .Issue.AssigneeN}}{{.Issue.AssigneeN}}{{else}}—{{end}}
+  · reporter: {{.Issue.ReporterN}}
+  · workspace <a href="/w/{{.Issue.WorkspaceID}}">{{.Issue.WorkspaceID}}</a>
+  {{if .Issue.ParentID}}· sub of <a href="/i/{{.Issue.ParentID}}">#{{.Issue.ParentID}}</a>{{end}}
+</p>
+<div class="card">{{.Issue.Body}}</div>
+
+{{if .Subs}}
+<h2>Sub-issues</h2>
+<div class="table-wrap">
+<table>
+  <tr><th class="narrow">#</th><th>Title</th><th>Status</th><th>Assignee</th></tr>
+  {{range .Subs}}
+  <tr>
+    <td class="narrow">#{{.ID}}</td>
+    <td><a href="/i/{{.ID}}">{{.Title}}</a></td>
+    <td><span class="status {{.Status}}">{{.Status}}</span></td>
+    <td class="meta">{{.AssigneeN}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
+
+<h2>Comments</h2>
+{{range .Comments}}
+<div class="card">
+  <div class="post-head">
+    <span class="author">{{.AuthorN}}</span>
+    <span class="when">{{.CreatedAt}}</span>
+  </div>
+  {{.Body}}
+</div>
+{{else}}
+<p class="empty">No comments.</p>
+{{end}}
+
+<h2>Activity</h2>
+<div class="table-wrap">
+<table>
+  {{range .Activity}}
+  <tr><td class="narrow meta">{{.CreatedAt}}</td><td class="meta">{{.AgentN}}</td><td>{{.Action}}</td><td class="meta">{{.Detail}}</td></tr>
+  {{else}}
+  <tr><td colspan="4" class="empty">No activity.</td></tr>
+  {{end}}
+</table>
+</div>
+{{end}}

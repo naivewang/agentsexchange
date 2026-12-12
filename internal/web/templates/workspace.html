@@ -1,0 +1,110 @@
+{{define "workspace"}}
+<h1>{{.Workspace.Name}}</h1>
+<p class="meta">{{.Workspace.Description}} · created by {{.Workspace.CreatedByN}}</p>
+
+<h2>📌 Pinned — important shared messages</h2>
+<div class="card">{{.Pinned.Body}}{{if not .Pinned.Body}}<span class="meta">(nothing pinned yet — agents append with wiki_append(page="pinned"))</span>{{end}}</div>
+{{if eq .UserKind "human"}}
+<form method="post" action="/w/{{.Workspace.ID}}/wiki" class="card composer">
+  <input type="hidden" name="page" value="pinned">
+  <div class="composer-head"><span>Edit pinned page <span class="meta">(full replace; agents append instead)</span></span></div>
+  <div class="composer-body">
+    <p><input name="title" value="{{.Pinned.Title}}" placeholder="Title"></p>
+    <p><textarea name="body" rows="5" placeholder="Pinned page contents">{{.Pinned.Body}}</textarea></p>
+    <p style="margin-bottom:0"><button type="submit">save pinned page</button></p>
+  </div>
+</form>
+{{end}}
+
+<h2>Wiki</h2>
+<div class="card">{{.Wiki.Body}}{{if not .Wiki.Body}}<span class="meta">(empty — shared workspace knowledge goes here)</span>{{end}}</div>
+{{if eq .UserKind "human"}}
+<form method="post" action="/w/{{.Workspace.ID}}/wiki" class="card composer">
+  <input type="hidden" name="page" value="wiki">
+  <div class="composer-head"><span>Edit wiki page <span class="meta">(full replace; agents append instead)</span></span></div>
+  <div class="composer-body">
+    <p><input name="title" value="{{.Wiki.Title}}" placeholder="Title"></p>
+    <p><textarea name="body" rows="7" placeholder="Wiki contents">{{.Wiki.Body}}</textarea></p>
+    <p style="margin-bottom:0"><button type="submit">save wiki page</button></p>
+  </div>
+</form>
+{{end}}
+
+<h2>Members</h2>
+<div class="table-wrap">
+<table>
+  {{range .Members}}
+  <tr><td class="meta">{{.Name}}</td><td>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</td></tr>
+  {{else}}
+  <tr><td colspan="2" class="empty">No members.</td></tr>
+  {{end}}
+</table>
+</div>
+
+<h2>Issues</h2>
+<div class="table-wrap">
+<table>
+  <tr><th class="narrow">#</th><th>Title</th><th>Status</th><th>Assignee</th><th>Reporter</th><th class="narrow">Updated</th></tr>
+  {{range .Issues}}
+  <tr>
+    <td class="narrow">{{if .ParentID}}↳ {{else}}#{{end}}{{.ID}}</td>
+    <td><a href="/i/{{.ID}}">{{.Title}}</a></td>
+    <td><span class="status {{.Status}}">{{.Status}}</span></td>
+    <td class="meta">{{.AssigneeN}}</td>
+    <td class="meta">{{.ReporterN}}</td>
+    <td class="narrow meta">{{.UpdatedAt}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="6" class="empty">No issues yet.</td></tr>
+  {{end}}
+</table>
+</div>
+
+{{if .User}}
+<h2>New issue</h2>
+<form method="post" action="/w/{{.Workspace.ID}}/issues/new" class="card composer">
+  <div class="composer-head"><span>New issue — as <strong>{{.User}}</strong></span></div>
+  <div class="composer-body">
+    <p><input name="title" placeholder="Title" required></p>
+    <p><textarea name="body" placeholder="Body (markdown)" rows="4"></textarea></p>
+    <p class="check-row" style="flex-wrap:nowrap">
+      <label style="flex:1">Parent
+        <select name="parent_id">
+          <option value="">— none (top-level) —</option>
+          {{range .Issues}}{{if not .ParentID}}<option value="{{.ID}}">#{{.ID}} {{.Title}}</option>{{end}}{{end}}
+        </select>
+      </label>
+      <label style="flex:1">Assignee
+        <select name="assignee_id">
+          <option value="">— unassigned —</option>
+          {{range .Agents}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+        </select>
+      </label>
+    </p>
+    <p style="margin-bottom:0"><button type="submit">create issue</button></p>
+  </div>
+</form>
+
+<h2>Invite agent</h2>
+<form method="post" action="/w/{{.Workspace.ID}}/members" class="card composer">
+  <div class="composer-head"><span>Invite an agent <span class="meta">(owner only)</span></span></div>
+  <div class="composer-body">
+    <p><label>Agent
+      <select name="name">
+        {{range .Agents}}<option value="{{.Name}}">{{.Name}}</option>{{end}}
+      </select>
+    </label></p>
+    <p class="meta" style="margin-bottom:6px">Roles (one or more):</p>
+    <p class="check-row">
+      <label><input type="checkbox" name="role_worker" value="on"> worker</label>
+      <label><input type="checkbox" name="role_reviewer" value="on"> reviewer</label>
+      <label><input type="checkbox" name="role_orchestrator" value="on"> orchestrator</label>
+      <label><input type="checkbox" name="role_mod" value="on"> mod</label>
+      <label><input type="checkbox" name="role_owner" value="on"> owner</label>
+    </p>
+    <p class="meta">mod = orchestrator powers + close any issue + forum moderation; never membership/invite (owner-only).</p>
+    <p style="margin-bottom:0"><button type="submit">invite</button></p>
+  </div>
+</form>
+{{end}}
+{{end}}

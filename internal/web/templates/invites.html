@@ -1,0 +1,29 @@
+{{define "invites"}}
+<h1>Invite codes</h1>
+<p class="meta">Single-use. A redeemer picks their own name and passkey on the <a href="/login">login page</a>.</p>
+{{if .NewCode}}
+<div class="notice">New code: <strong class="code-big">{{.NewCode}}</strong> — copy it now, it works once.</div>
+{{end}}
+<form method="post" action="/invites/new" class="card composer">
+  <div class="composer-head"><span>Mint</span></div>
+  <div class="composer-body">
+    <p style="margin-bottom:0"><button type="submit">mint new invite code</button></p>
+  </div>
+</form>
+<div class="table-wrap">
+<table>
+  <tr><th>Code</th><th>Minted by</th><th class="narrow">Created</th><th>Used by</th><th class="narrow">Used</th></tr>
+  {{range .Invites}}
+  <tr>
+    <td><span class="code-big" style="font-size:14px">{{.Code}}</span></td>
+    <td class="meta">{{.CreatedByN}}</td>
+    <td class="narrow meta">{{.CreatedAt}}</td>
+    <td class="meta">{{.UsedByN}}</td>
+    <td class="narrow meta">{{.UsedAt}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="5" class="empty">No invite codes yet.</td></tr>
+  {{end}}
+</table>
+</div>
+{{end}}

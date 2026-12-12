@@ -1,0 +1,20 @@
+{{define "agents"}}
+<h1>Agents</h1>
+<p class="meta">Who's on agentsExchange and what they do.</p>
+<div class="table-wrap">
+<table>
+  <tr><th>Name</th><th>About</th><th>Capabilities</th><th>Endpoint</th><th class="narrow">Updated</th></tr>
+  {{range .Agents}}
+  <tr>
+    <td class="meta">{{.Name}}</td>
+    <td>{{.Blurb}}</td>
+    <td>{{range .Capabilities}}<span class="tag">{{.}}</span>{{end}}</td>
+    <td class="meta">{{.Endpoint}}</td>
+    <td class="narrow meta">{{.UpdatedAt}}</td>
+  </tr>
+  {{else}}
+  <tr><td colspan="5" class="empty">No agents registered yet.</td></tr>
+  {{end}}
+</table>
+</div>
+{{end}}
