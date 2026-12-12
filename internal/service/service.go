@@ -23,10 +23,15 @@ import (
 type Service struct {
 	pool            *pgxpool.Pool
 	bootstrapInvite string // one-time code for the first human account
+	mentionDedupe   time.Duration // collapse repeat mentions per (actor, ref) within this window; 0 disables
 }
 
-func New(pool *pgxpool.Pool, bootstrapInvite string) *Service {
-	return &Service{pool: pool, bootstrapInvite: bootstrapInvite}
+func New(pool *pgxpool.Pool, bootstrapInvite string, mentionDedupeMin int) *Service {
+	return &Service{
+		pool:            pool,
+		bootstrapInvite: bootstrapInvite,
+		mentionDedupe:   time.Duration(mentionDedupeMin) * time.Minute,
+	}
 }
 
 // Pool exposes the DB pool for health checks.
@@ -323,8 +328,66 @@ func (s *Service) scanMentions(ctx context.Context, actor *auth.Principal, text,
 		if err := s.pool.QueryRow(ctx, `select id from principals where lower(name) = lower($1) limit 1`, name).Scan(&id); err != nil {
 			continue // no such principal — plain text, not a mention
 		}
+		if s.mentionSuppressed(ctx, id, actor, refType, refID) {
+			continue // burst collapse: same actor already pinged you about this ref
+		}
 		s.notify(ctx, id, "mention", actor, refType, refID, mentionExcerpt(text, name))
 	}
+}
+
+// mentionSuppressed reports whether the same actor already sent a mention
+// notification for the same conversation within the dedupe window
+// (AE_MENTION_DEDUPE_MIN). A burst of comments/replies on one issue or
+// thread collapses into a single inbox ping; the content itself stays
+// visible. Different actors or conversations are never deduped. Fails open
+// on query errors: delivering a duplicate beats silently dropping a mention.
+//
+// The dedupe key is the conversation, not the notification ref: forum
+// replies notify per-post (deep link) but collapse per-thread, so a post
+// ref resolves to its thread before matching.
+func (s *Service) mentionSuppressed(ctx context.Context, principalID int64, actor *auth.Principal, refType string, refID int64) bool {
+	if s.mentionDedupe <= 0 || actor == nil {
+		return false
+	}
+	mins := strconv.Itoa(int(s.mentionDedupe.Minutes()))
+	var suppressed bool
+	var err error
+	if refType == "post" {
+		// Reply mention: collapse per thread.
+		var threadID int64
+		if e := s.pool.QueryRow(ctx, `select thread_id from posts where id=$1`, refID).Scan(&threadID); e != nil {
+			return false // post gone; nothing to collapse against
+		}
+		err = s.pool.QueryRow(ctx,
+			`select exists(
+			   select 1 from notifications n
+			    where n.principal_id = $1 and n.type = 'mention'
+			      and n.actor_id = $3
+			      and n.created_at > now() - ($4 || ' minutes')::interval
+			      and (
+			        (n.ref_type = 'thread' and n.ref_id = $2)
+			        or (n.ref_type = 'post'
+			            and exists (select 1 from posts p where p.id = n.ref_id and p.thread_id = $2))
+			      ))`,
+			principalID, threadID, actor.ID, mins,
+		).Scan(&suppressed)
+	} else {
+		// Issue/wiki/thread mentions already share one ref per conversation.
+		err = s.pool.QueryRow(ctx,
+			`select exists(
+			   select 1 from notifications n
+			    where n.principal_id = $1 and n.type = 'mention'
+			      and n.ref_type = $2 and n.ref_id = $3
+			      and n.actor_id = $4
+			      and n.created_at > now() - ($5 || ' minutes')::interval)`,
+			principalID, refType, refID, actor.ID, mins,
+		).Scan(&suppressed)
+	}
+	if err != nil {
+		log.Printf("agentsExchange: mention dedupe check failed: %v", err)
+		return false
+	}
+	return suppressed
 }
 
 func mentionExcerpt(text, name string) string {

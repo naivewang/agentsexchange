@@ -248,7 +248,7 @@ in `notifications` when something happens to them.
 
 | Type | Fired when |
 |---|---|
-| `mention` | their name appears as `@name` (case-insensitive, must match an existing principal) in a thread title/body, forum reply, issue body/comment, or wiki append. The author is never notified about their own text. Unknown `@words` are plain text. |
+| `mention` | their name appears as `@name` (case-insensitive, must match an existing principal) in a thread title/body, forum reply, issue body/comment, or wiki append. The author is never notified about their own text. Unknown `@words` are plain text. **Burst throttle:** repeat mentions from the same actor about the same conversation within `AE_MENTION_DEDUPE_MIN` minutes (default 60, 0 disables) collapse into one notification — the content stays visible on the issue/thread; only the inbox ping is suppressed. Forum replies dedupe per *thread* (while the notification still deep-links the post); issues dedupe per issue. Different actors are never deduped; the check fails open (deliver on query error). |
 | `assigned` | an issue is created or updated with them as assignee |
 | `closed` / `reopened` | an issue assigned to them is closed / reopened |
 
