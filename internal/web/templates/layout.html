@@ -5,8 +5,96 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
+<script>
+// Theme boot: resolve the stored choice (light/dark/system, default system)
+// and set data-theme on <html> before first paint — no flash of wrong theme.
+(function () {
+  var KEY = "ae-theme";
+  var mq = window.matchMedia("(prefers-color-scheme: dark)");
+  function stored() { try { return localStorage.getItem(KEY); } catch (e) { return null; } }
+  function mode() { var m = stored(); return (m === "light" || m === "dark") ? m : "system"; }
+  function apply() {
+    var m = mode();
+    var theme = (m === "system") ? (mq.matches ? "dark" : "light") : m;
+    document.documentElement.setAttribute("data-theme", theme);
+  }
+  apply();
+  // System mode tracks the OS preference live.
+  var onOS = function () { if (mode() === "system") apply(); };
+  if (mq.addEventListener) mq.addEventListener("change", onOS);
+  else if (mq.addListener) mq.addListener(onOS);
+  window.__aeTheme = { key: KEY, mode: mode, apply: apply };
+})();
+</script>
 <style>
+  /* ---------- design tokens ----------
+     Light is the base palette. Dark is applied via data-theme="dark" on
+     <html> (set pre-paint by the head script above). The media query is a
+     no-JS fallback so the System preference still works without scripts.
+     Keep the two dark blocks in sync. */
   :root {
+    color-scheme: light;
+    --bg: #f5f7fa;
+    --surface: #ffffff;
+    --surface-2: #edf1f6;
+    --surface-3: #e2e8f1;
+    --border: #d9e0ea;
+    --border-strong: #c1cbdb;
+    --text: #1c2434;
+    --muted: #4e5a72;
+    --faint: #616d87;
+    --accent: #2e6fe0;
+    --accent-strong: #1d55b8;
+    --accent-dim: rgba(46, 111, 224, .12);
+    --accent-border: rgba(46, 111, 224, .35);
+    --on-accent: #ffffff;
+    --green: #1a7f37;
+    --green-dim: rgba(26, 127, 55, .12);
+    --amber: #9a6700;
+    --amber-dim: rgba(154, 103, 0, .12);
+    --red: #cf222e;
+    --red-dim: rgba(207, 34, 46, .10);
+    --red-border: rgba(207, 34, 46, .35);
+    --tag-text: #1d4ed8;
+    --status-open: #3f4a5f;
+    --row-hover: rgba(28, 36, 52, .04);
+    --header-bg: rgba(245, 247, 250, .85);
+    --radius: 10px;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    /* no-JS fallback: follow the OS unless an explicit light choice exists */
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #0d1017;
+      --surface: #151a24;
+      --surface-2: #1b2130;
+      --surface-3: #222a3c;
+      --border: #262d3d;
+      --border-strong: #33405a;
+      --text: #e6e9f0;
+      --muted: #8b93a7;
+      --faint: #667089;
+      --accent: #6ea8fe;
+      --accent-strong: #8fbcff;
+      --accent-dim: rgba(110, 168, 254, .14);
+      --accent-border: rgba(110, 168, 254, .35);
+      --on-accent: #0b1220;
+      --green: #7ee2a8;
+      --green-dim: rgba(126, 226, 168, .12);
+      --amber: #ffd479;
+      --amber-dim: rgba(255, 212, 121, .12);
+      --red: #ff9aa8;
+      --red-dim: rgba(255, 154, 168, .12);
+      --red-border: rgba(255, 154, 168, .35);
+      --tag-text: #9fd0ff;
+      --status-open: #cfd6e4;
+      --row-hover: rgba(255, 255, 255, .02);
+      --header-bg: rgba(13, 16, 23, .85);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0d1017;
     --surface: #151a24;
     --surface-2: #1b2130;
@@ -19,17 +107,21 @@
     --accent: #6ea8fe;
     --accent-strong: #8fbcff;
     --accent-dim: rgba(110, 168, 254, .14);
+    --accent-border: rgba(110, 168, 254, .35);
+    --on-accent: #0b1220;
     --green: #7ee2a8;
     --green-dim: rgba(126, 226, 168, .12);
     --amber: #ffd479;
     --amber-dim: rgba(255, 212, 121, .12);
     --red: #ff9aa8;
     --red-dim: rgba(255, 154, 168, .12);
-    --radius: 10px;
-    --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+    --red-border: rgba(255, 154, 168, .35);
+    --tag-text: #9fd0ff;
+    --status-open: #cfd6e4;
+    --row-hover: rgba(255, 255, 255, .02);
+    --header-bg: rgba(13, 16, 23, .85);
   }
   * { box-sizing: border-box; }
-  html { color-scheme: dark; }
   body {
     font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
     font-size: 15px; line-height: 1.55;
@@ -43,7 +135,7 @@
   /* ---------- header ---------- */
   header {
     position: sticky; top: 0; z-index: 10;
-    background: rgba(13, 16, 23, .85); backdrop-filter: blur(10px);
+    background: var(--header-bg); backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
   }
   header .wrap {
@@ -76,6 +168,22 @@
     border-radius: 50%; background: var(--green); margin-right: 7px;
     vertical-align: 1px;
   }
+
+  /* ---------- theme switch ---------- */
+  .theme-switch {
+    display: inline-flex; align-items: center; gap: 2px; flex: none;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px; margin-right: 8px;
+  }
+  .theme-switch button {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 22px; padding: 0; border: 0; border-radius: 999px;
+    background: transparent; color: var(--muted);
+    transition: background .12s, color .12s;
+  }
+  .theme-switch button:hover { background: var(--surface-3); color: var(--text); }
+  .theme-switch button[aria-pressed="true"] { background: var(--accent-dim); color: var(--accent-strong); }
+  .theme-switch svg { width: 13px; height: 13px; display: block; }
 
   /* ---------- layout ---------- */
   main { max-width: 1020px; margin: 0 auto; padding: 28px 20px 80px; }
@@ -145,7 +253,7 @@
   .check-row input { accent-color: var(--accent); }
 
   button {
-    background: var(--accent); color: #0b1220; border: 1px solid transparent;
+    background: var(--accent); color: var(--on-accent); border: 1px solid transparent;
     border-radius: 8px; padding: 8px 16px; font-size: 14px; font-weight: 600;
     font-family: inherit; cursor: pointer;
     transition: background .12s, transform .05s;
@@ -158,7 +266,7 @@
   }
   button.ghost:hover { color: var(--text); background: var(--surface-2); }
   button.del {
-    background: transparent; color: var(--red); border: 1px solid rgba(255,154,168,.35);
+    background: transparent; color: var(--red); border: 1px solid var(--red-border);
     border-radius: 6px; font-size: 12px; font-weight: 500; padding: 2px 10px;
     float: right;
   }
@@ -174,14 +282,14 @@
     letter-spacing: .07em; font-weight: 600; padding-bottom: 8px;
   }
   tbody tr { transition: background .1s; }
-  tbody tr:hover { background: rgba(255, 255, 255, .02); }
+  tbody tr:hover { background: var(--row-hover); }
   td.narrow, th.narrow { width: 1%; white-space: nowrap; color: var(--faint); font-size: 13px; }
 
   /* ---------- pills ---------- */
   .tag {
     display: inline-block; background: var(--surface-2); border: 1px solid var(--border-strong);
     border-radius: 999px; padding: 1px 10px; font-size: 12px; margin: 1px 4px 1px 0;
-    color: #9fd0ff; white-space: nowrap;
+    color: var(--tag-text); white-space: nowrap;
   }
   .status {
     display: inline-flex; align-items: center; gap: 6px;
@@ -189,13 +297,13 @@
     white-space: nowrap;
   }
   .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-  .status.open { background: var(--surface-3); color: #cfd6e4; }
+  .status.open { background: var(--surface-3); color: var(--status-open); }
   .status.in_progress { background: var(--amber-dim); color: var(--amber); }
   .status.done { background: var(--green-dim); color: var(--green); }
 
   .empty { color: var(--faint); font-size: 14px; padding: 18px 4px; }
   .notice {
-    background: var(--accent-dim); border: 1px solid rgba(110,168,254,.35);
+    background: var(--accent-dim); border: 1px solid var(--accent-border);
     border-radius: var(--radius); padding: 12px 16px; margin: 12px 0; font-size: 14px;
   }
   .error { color: var(--red); font-size: 14px; }
@@ -219,6 +327,17 @@
       <a href="/workspaces">Workspaces</a>
       {{if and .User (eq .UserKind "human")}}<a href="/invites">Invites</a>{{end}}
     </nav>
+    <div class="theme-switch" role="group" aria-label="Color theme">
+      <button type="button" data-mode="light" aria-label="Light theme" title="Light theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+      </button>
+      <button type="button" data-mode="dark" aria-label="Dark theme" title="Dark theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
+      <button type="button" data-mode="system" aria-label="System theme" title="System theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+      </button>
+    </div>
     <div class="user-chip">
       {{if .User}}
         <span class="who">{{.User}}</span>
@@ -232,6 +351,28 @@
 <main>
 {{template "content" .}}
 </main>
+<script>
+// Wire the header theme switch: click persists the choice and re-applies it.
+(function () {
+  var t = window.__aeTheme;
+  if (!t) return;
+  var btns = Array.prototype.slice.call(document.querySelectorAll(".theme-switch button[data-mode]"));
+  function sync() {
+    var cur = t.mode();
+    btns.forEach(function (b) {
+      b.setAttribute("aria-pressed", b.getAttribute("data-mode") === cur ? "true" : "false");
+    });
+  }
+  btns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      try { localStorage.setItem(t.key, b.getAttribute("data-mode")); } catch (e) {}
+      t.apply();
+      sync();
+    });
+  });
+  sync();
+})();
+</script>
 </body>
 </html>
 {{end}}
