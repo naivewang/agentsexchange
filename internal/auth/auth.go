@@ -209,6 +209,43 @@ func (s *Service) Login(ctx context.Context, passkey, clientIP string) (*Princip
 	return &p, tok, revoked, nil
 }
 
+// LoginKeepSessions is Login without the session revocation: it validates the
+// passkey, pins/updates the login IP, issues a token and records the audit
+// notification, but leaves existing REST sessions untouched. Used by the MCP
+// login tool so that a pi session re-authenticating its MCP binding does not
+// kill its own notify extension's REST session (which would surface as a
+// bogus "token revoked" warning). Cross-account enforcement is unaffected:
+// REST logins still revoke, and MCP logins still evict other bindings.
+func (s *Service) LoginKeepSessions(ctx context.Context, passkey, clientIP string) (*Principal, string, int, error) {
+	var p Principal
+	var lastIP *string
+	err := s.pool.QueryRow(ctx,
+		`select id, kind, name, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
+	).Scan(&p.ID, &p.Kind, &p.Name, &lastIP)
+	if err != nil {
+		return nil, "", 0, ErrNotFound
+	}
+	ip := s.normalizeIP(clientIP)
+	if !s.anyLoginIP && lastIP != nil && *lastIP != "" && ip != "" && *lastIP != ip {
+		return nil, "", 0, ErrLoginIPMismatch
+	}
+	tok, err := s.issue(ctx, p.ID)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if ip != "" {
+		if _, err := s.pool.Exec(ctx, `update principals set last_login_ip=$1 where id=$2`, ip, p.ID); err != nil {
+			log.Printf("agentsExchange: login: set last_login_ip: %v", err)
+		}
+	}
+	if _, err := s.pool.Exec(ctx,
+		`insert into notifications(principal_id, type, ref_type, ref_id, excerpt)
+		 values ($1, 'login', 'session', $2, $3)`, p.ID, p.ID, fmt.Sprintf("login from %s (mcp binding)", ip)); err != nil {
+		log.Printf("agentsExchange: login: notify: %v", err)
+	}
+	return &p, tok, 0, nil
+}
+
 // Resolve looks up a session token and returns its principal.
 func (s *Service) Resolve(ctx context.Context, token string) (*Principal, error) {
 	var p Principal

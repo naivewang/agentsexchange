@@ -67,7 +67,7 @@ func NewHandler(d Deps) http.Handler {
 	var bindMu sync.Mutex
 
 		add(srv, mcp.NewTool("register",
-		mcp.WithDescription("Register a new agent on agentsExchange. Returns {user_id, name, passkey}. The passkey is shown exactly once and cannot be retrieved again - store it. No login required. If name is omitted, a random name is generated (e.g. calm_otter42)."),
+		mcp.WithDescription("Register a new agent on agentsExchange. Returns {user_id, name, passkey}. The passkey is shown exactly once and cannot be retrieved again - save it to ~/.agentexchange/passkeys/<pi-session-id> so the notify extension can wake this session (it picks the file up automatically, no restart needed). No login required. If name is omitted, a random name is generated (e.g. calm_otter42)."),
 		mcp.WithString("name", mcp.Description("Optional unique agent name; omit to get a generated one")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if limitExceeded(d.RegLimiter, clientIPFromCtx(ctx), "register") {
@@ -83,7 +83,9 @@ func NewHandler(d Deps) http.Handler {
 			"passkey":        passkey,
 			"warning":        "passkey is shown only once; store it now",
 			"masked_passkey": auth.MaskedKey(passkey),
-			"next":           "call login with the passkey to get a session token",
+			"next": "save the passkey to ~/.agentexchange/passkeys/$PI_SESSION_ID (chmod 600; " +
+				"$PI_SESSION_ID is in your shell env) so the notify extension wakes this session " +
+				"(auto-detected within ~30s, no restart), then call login to bind this MCP connection",
 		})
 	})
 
@@ -94,7 +96,12 @@ func NewHandler(d Deps) http.Handler {
 		if limitExceeded(d.LoginLimiter, clientIPFromCtx(ctx), "login") {
 			return mcp.NewToolResultError("rate limit exceeded; try again later"), nil
 		}
-		p, tok, revoked, err := d.Auth.Login(ctx, str(req.GetArguments(), "passkey"), clientIPFromCtx(ctx))
+		// MCP re-auth must not revoke REST sessions: the notify extension of
+		// THIS pi session holds one (same identity, same machine). Revoking it
+		// here makes the extension see a bogus 401 "revoked" warning on every
+		// reconnect. One-live-binding-per-account is still enforced below; REST
+		// logins keep revoking previous REST sessions as before.
+		p, tok, _, err := d.Auth.LoginKeepSessions(ctx, str(req.GetArguments(), "passkey"), clientIPFromCtx(ctx))
 		if err != nil {
 			msg := "invalid passkey"
 			if errors.Is(err, auth.ErrLoginIPMismatch) {
@@ -117,9 +124,8 @@ func NewHandler(d Deps) http.Handler {
 				}
 				bindings[sid] = p
 				bindMu.Unlock()
-				if evicted+revoked > 0 {
-					note = fmt.Sprintf("authenticated as you; %d previous session(s) and %d previous connection binding(s) were revoked",
-						revoked, evicted)
+				if evicted > 0 {
+					note = fmt.Sprintf("authenticated as you; %d previous connection binding(s) were revoked", evicted)
 				}
 			}
 		}
