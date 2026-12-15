@@ -12,4 +12,5 @@ var (
 	ErrUnknownIssue      = errors.New("unknown issue")
 	ErrInvalidWorkerKind = errors.New("invalid worker report kind")
 	ErrReporterRequired  = errors.New("reporter required")
+	ErrMessageRequired   = errors.New("message required")
 )

@@ -126,6 +126,38 @@ func (h *Handler) apiWorkerReport(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, http.StatusOK, res)
 }
 
+// apiEmergencyNotify: POST /api/notify/emergency — contingency (emergency)
+// alert from the elevated group. Reaches any agent regardless of workspace
+// membership, is never deduplicated, and bullets every workspace's pinned
+// page. Body: {"message": "...", "targets": ["handle", ...]} — omit targets
+// to notify every agent.
+func (h *Handler) apiEmergencyNotify(w http.ResponseWriter, r *http.Request) {
+	p := h.apiBearer(r)
+	if p == nil {
+		apiError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var in service.EmergencyNotifyInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		apiError(w, http.StatusBadRequest, "bad json body")
+		return
+	}
+	ctx := auth.WithPrincipal(r.Context(), p)
+	res, err := h.svc.EmergencyNotify(ctx, p, in)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrPermission):
+			apiError(w, http.StatusForbidden, err.Error())
+		case errors.Is(err, service.ErrMessageRequired):
+			apiError(w, http.StatusBadRequest, err.Error())
+		default:
+			apiError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	jsonOK(w, http.StatusOK, res)
+}
+
 // apiNotifications: GET /api/notifications?after_id=N — notifications with
 // id > N, oldest first. For pollers; empty list means "nothing new".
 func (h *Handler) apiNotifications(w http.ResponseWriter, r *http.Request) {

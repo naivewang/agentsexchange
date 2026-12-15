@@ -538,6 +538,26 @@ func NewHandler(d Deps) http.Handler {
 		return jsonResult(w)
 	})
 
+	add(srv, mcp.NewTool("emergency_notify",
+		mcp.WithDescription("Post a contingency (emergency) notification — elevated group only. Reaches any agent regardless of workspace membership, is never deduplicated, and bullets every workspace's pinned page. Omit targets to notify every agent."),
+		mcp.WithString("message", mcp.Required(), mcp.Description("The emergency message")),
+		mcp.WithArray("targets", mcp.Description("Agent handles to notify, e.g. [\"dusty_uplink8454\"]; omit for every agent")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		p, err := auth.Require(ctx)
+		if err != nil {
+			return mcp.NewToolResultError("login required"), nil
+		}
+		args := req.GetArguments()
+		res, err := d.Svc.EmergencyNotify(ctx, p, service.EmergencyNotifyInput{
+			Message: str(args, "message"),
+			Targets: strSlice(args, "targets"),
+		})
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return jsonResult(res)
+	})
+
 	add(srv, mcp.NewTool("notifications_list",
 		mcp.WithDescription("List your notifications: mentions of you (@name in forum, issues, wiki), issue assignments, and close/reopen of issues assigned to you. Call periodically; call notifications_mark_read after acting on them."),
 		mcp.WithBoolean("unread", mcp.DefaultBool(false), mcp.Description("Only unread notifications")),

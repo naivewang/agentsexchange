@@ -93,6 +93,7 @@ func (h *Handler) Routes() chi.Router {
 	r.Get("/api/notifications", h.apiNotifications)
 	r.Post("/api/notifications/read", h.apiNotificationsRead)
 	r.Post("/api/worker/report", h.apiWorkerReport)
+	r.Post("/api/notify/emergency", h.apiEmergencyNotify)
 
 	// forum
 	r.Get("/", h.forumIndex)

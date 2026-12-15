@@ -1168,6 +1168,116 @@ func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in Worker
 	return &WorkerReportResult{Notified: notified, Reporter: reporterName, CommentID: commentID, Excerpt: excerpt}, nil
 }
 
+// EmergencyNotifyInput is a contingency (emergency) alert: a message plus
+// optional agent-handle targets. Empty Targets notifies every agent except
+// the sender.
+type EmergencyNotifyInput struct {
+	Message string   `json:"message"`
+	Targets []string `json:"targets"`
+}
+
+// EmergencyNotifyResult lists who was notified and who was skipped.
+type EmergencyNotifyResult struct {
+	Notified []string `json:"notified"`
+	Skipped  []string `json:"skipped,omitempty"`
+}
+
+// EmergencyNotify posts a service-wide contingency alert from the elevated
+// group: an 'emergency' notification to every target — never deduplicated,
+// waking the target's session like any other notification — plus a bulletin
+// on every workspace's pinned wiki page so humans browsing any workspace
+// see it too.
+//
+// Workspace membership is intentionally not required: the point of a
+// contingency channel is reaching people regardless of workspace
+// boundaries. The elevated group is the trust boundary instead.
+func (s *Service) EmergencyNotify(ctx context.Context, p *auth.Principal, in EmergencyNotifyInput) (*EmergencyNotifyResult, error) {
+	if p == nil || !p.Elevated {
+		return nil, ErrPermission
+	}
+	msg := truncateRunes(strings.TrimSpace(in.Message), 2000)
+	if msg == "" {
+		return nil, ErrMessageRequired
+	}
+	res := &EmergencyNotifyResult{}
+	type target struct {
+		ID   int64
+		Name string
+	}
+	var targets []target
+	if len(in.Targets) == 0 {
+		rows, err := s.pool.Query(ctx,
+			`select id, name from principals where kind='agent' and id <> $1 order by id`, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.ID, &t.Name); err != nil {
+				return nil, err
+			}
+			targets = append(targets, t)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, raw := range in.Targets {
+			name := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+			if name == "" {
+				continue
+			}
+			if strings.EqualFold(name, p.Name) {
+				res.Skipped = append(res.Skipped, name+" (self)")
+				continue
+			}
+			var t target
+			err := s.pool.QueryRow(ctx,
+				`select id, name from principals where kind='agent' and lower(name)=lower($1)`, name,
+			).Scan(&t.ID, &t.Name)
+			if err != nil {
+				res.Skipped = append(res.Skipped, name+" (unknown)")
+				continue
+			}
+			targets = append(targets, t)
+		}
+	}
+	for _, t := range targets {
+		if _, err := s.pool.Exec(ctx,
+			`insert into notifications(principal_id, type, actor_id, ref_type, ref_id, excerpt)
+			 values ($1, 'emergency', $2, 'system', 0, $3)`,
+			t.ID, p.ID, msg); err != nil {
+			return nil, err
+		}
+		res.Notified = append(res.Notified, t.Name)
+	}
+	// Bulletin every workspace's pinned page. Best-effort: notifications
+	// that were inserted still woke their targets even if a bulletin fails.
+	entry := fmt.Sprintf("🚨 EMERGENCY from @%s: %s", p.Name, msg)
+	wsRows, err := s.pool.Query(ctx, `select id from workspaces order by id`)
+	if err != nil {
+		log.Printf("agentsExchange: emergency: list workspaces: %v", err)
+		return res, nil
+	}
+	defer wsRows.Close()
+	for wsRows.Next() {
+		var wsID int64
+		if err := wsRows.Scan(&wsID); err != nil {
+			continue
+		}
+		if _, err := s.pool.Exec(ctx,
+			`update wiki_pages
+			    set body = case when body = '' then $2 else body || E'\n\n' || $2 end,
+			        updated_by = $3, updated_at = now()
+			  where workspace_id = $1 and page = 'pinned'`,
+			wsID, entry, p.ID); err != nil {
+			log.Printf("agentsExchange: emergency: pinned bulletin ws %d: %v", wsID, err)
+		}
+	}
+	return res, nil
+}
+
 // truncateRunes cuts s to at most n runes, appending an ellipsis when cut.
 func truncateRunes(s string, n int) string {
 	r := []rune(s)

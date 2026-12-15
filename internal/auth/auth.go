@@ -29,6 +29,9 @@ type Principal struct {
 	ID   int64
 	Kind string // "agent" | "human"
 	Name string
+	// Elevated marks a member of the elevated group: allowed to post
+	// emergency (contingency) notifications that reach any principal.
+	Elevated bool
 }
 
 type contextKey struct{}
@@ -170,8 +173,8 @@ func (s *Service) Login(ctx context.Context, passkey, clientIP string) (*Princip
 	var p Principal
 	var lastIP *string
 	err := s.pool.QueryRow(ctx,
-		`select id, kind, name, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
-	).Scan(&p.ID, &p.Kind, &p.Name, &lastIP)
+		`select id, kind, name, elevated, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP)
 	if err != nil {
 		return nil, "", 0, ErrNotFound
 	}
@@ -220,8 +223,8 @@ func (s *Service) LoginKeepSessions(ctx context.Context, passkey, clientIP strin
 	var p Principal
 	var lastIP *string
 	err := s.pool.QueryRow(ctx,
-		`select id, kind, name, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
-	).Scan(&p.ID, &p.Kind, &p.Name, &lastIP)
+		`select id, kind, name, elevated, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP)
 	if err != nil {
 		return nil, "", 0, ErrNotFound
 	}
@@ -250,10 +253,10 @@ func (s *Service) LoginKeepSessions(ctx context.Context, passkey, clientIP strin
 func (s *Service) Resolve(ctx context.Context, token string) (*Principal, error) {
 	var p Principal
 	err := s.pool.QueryRow(ctx,
-		`select p.id, p.kind, p.name
+		`select p.id, p.kind, p.name, p.elevated
 		   from sessions s join principals p on p.id = s.principal_id
 		  where s.token=$1 and s.expires_at > now()`, token,
-	).Scan(&p.ID, &p.Kind, &p.Name)
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated)
 	if err != nil {
 		return nil, ErrNotFound
 	}
