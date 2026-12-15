@@ -1011,6 +1011,172 @@ func (s *Service) ListComments(ctx context.Context, issueID int64) ([]*Comment, 
 	return out, rows.Err()
 }
 
+// ---------- workermode ----------
+
+// Worker-report kinds, matching the pi extension's workermode failsafe:
+//
+//	final  — clean session stop carrying the worker's last assistant message
+//	         (its intended ask / review request)
+//	silent — the session ended but produced no final message (failsafe)
+//	stale  — the worker process died without running its shutdown report;
+//	         another session on the same machine swept its marker file
+const (
+	WorkerFinal  = "final"
+	WorkerSilent = "silent"
+	WorkerStale  = "stale"
+)
+
+// WorkerReportInput is the JSON body of POST /api/worker/report.
+type WorkerReportInput struct {
+	Reporter      string `json:"reporter"`       // explicit handle; resolved from the issue when empty
+	Kind          string `json:"kind"`           // final | silent | stale
+	Summary       string `json:"summary"`        // worker's last assistant text (kind=final)
+	Reason        string `json:"reason"`         // shutdown reason / extra context
+	IssueID       int64  `json:"issue_id"`       // optional issue binding (0 = none)
+	Task          string `json:"task"`           // optional short task description
+	Worker        string `json:"worker"`         // worker agent handle (informational)
+	WorkerSession string `json:"worker_session"` // worker pi session id (informational)
+}
+
+// WorkerReportResult is returned to the reporting session.
+type WorkerReportResult struct {
+	Notified  bool   `json:"notified"`
+	Reporter  string `json:"reporter"`
+	CommentID int64  `json:"comment_id,omitempty"`
+	Excerpt   string `json:"excerpt"`
+}
+
+// WorkerReport delivers a workermode stop report: when the worker is bound to
+// an issue (and may comment there) the report is filed as an issue comment so
+// it is visible in the web UI, and the reporter principal gets a
+// 'worker_report' notification so their poller wakes them. The reporter is
+// the explicit handle, else the bound issue's reporter. A worker never
+// notifies itself (the comment still lands). Deliberate fail-open on the
+// comment step: a worker that lost workspace membership still informs the
+// reporter — the notification is the promise, the comment a bonus.
+func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in WorkerReportInput) (*WorkerReportResult, error) {
+	if _, err := auth.Require(ctx); err != nil || p == nil {
+		return nil, err
+	}
+	switch in.Kind {
+	case WorkerFinal, WorkerSilent, WorkerStale:
+	default:
+		return nil, fmt.Errorf("%w: got %q (want final|silent|stale)", ErrInvalidWorkerKind, in.Kind)
+	}
+
+	// Resolve the issue binding, if any.
+	var issue *Issue
+	if in.IssueID > 0 {
+		var err error
+		issue, err = s.getIssueRow(ctx, in.IssueID)
+		if err != nil {
+			return nil, ErrUnknownIssue
+		}
+	}
+
+	// Resolve the reporter: explicit handle wins, else the issue's reporter.
+	reporterID, reporterName := int64(0), ""
+	if name := strings.TrimSpace(in.Reporter); name != "" {
+		err := s.pool.QueryRow(ctx,
+			`select id, name from principals where lower(name) = lower($1) limit 1`, name,
+		).Scan(&reporterID, &reporterName)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrUnknownReporter
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else if issue != nil {
+		reporterID, reporterName = issue.ReporterID, issue.ReporterN
+	} else {
+		return nil, fmt.Errorf("%w (or bind an existing issue)", ErrReporterRequired)
+	}
+
+	// Who is reporting (for the text): the agent handle when known, else the
+	// pi session id, else a generic phrase.
+	var who string
+	if w := strings.TrimSpace(in.Worker); w != "" {
+		who = "@" + strings.TrimPrefix(w, "@")
+	} else if sess := strings.TrimSpace(in.WorkerSession); sess != "" {
+		who = "worker session " + sess
+	} else {
+		who = "a worker"
+	}
+	reasonSuffix := ""
+	if r := strings.TrimSpace(in.Reason); r != "" {
+		reasonSuffix = ": " + truncateRunes(r, 60)
+	}
+
+	var excerpt string
+	switch in.Kind {
+	case WorkerFinal:
+		sum := truncateRunes(strings.TrimSpace(in.Summary), 400)
+		if sum == "" {
+			sum = "(no final message was captured)"
+		}
+		excerpt = fmt.Sprintf("%s stopped — final report: %s", who, sum)
+	case WorkerSilent:
+		excerpt = fmt.Sprintf("%s stopped without producing a final report (silent stop%s). Check on it if it mattered.", who, reasonSuffix)
+	case WorkerStale:
+		excerpt = fmt.Sprintf("%s stopped without reporting back (the process was likely killed%s).", who, reasonSuffix)
+	}
+	if t := strings.TrimSpace(in.Task); t != "" {
+		excerpt += " Task: " + truncateRunes(t, 120)
+	}
+
+	// Issue comment: the web-visible artifact. Comment authz mirrors Comment()
+	// (members and humans); when the worker is no longer a member the comment
+	// is skipped but the reporter is still notified (fail-open, see above).
+	var commentID int64
+	if issue != nil && (p.Kind == "human" || s.isMember(ctx, issue.WorkspaceID, p.ID)) {
+		body := fmt.Sprintf("**workermode stop report** (%s)\n\n", in.Kind)
+		if in.Kind == WorkerFinal {
+			body += truncateRunes(strings.TrimSpace(in.Summary), 2000)
+			if body == fmt.Sprintf("**workermode stop report** (%s)\n\n", in.Kind) {
+				body += excerpt
+			}
+		} else {
+			body += excerpt
+		}
+		if err := s.pool.QueryRow(ctx,
+			`insert into comments(issue_id, author_id, body) values ($1, $2, $3) returning id`,
+			issue.ID, p.ID, body,
+		).Scan(&commentID); err != nil {
+			return nil, err
+		}
+		s.logActivity(ctx, issue.ID, p.ID, "worker_report", in.Kind)
+	}
+
+	// Reporter notification (wakes their poller). Never notify the actor
+	// about their own action.
+	notified := false
+	if reporterID != p.ID {
+		refType, refID := "worker", int64(0)
+		if issue != nil {
+			refType, refID = "issue", issue.ID
+		}
+		if _, err := s.pool.Exec(ctx,
+			`insert into notifications(principal_id, type, actor_id, ref_type, ref_id, excerpt)
+			 values ($1, 'worker_report', $2, $3, $4, $5)`,
+			reporterID, p.ID, refType, refID, excerpt,
+		); err != nil {
+			return nil, err
+		}
+		notified = true
+	}
+
+	return &WorkerReportResult{Notified: notified, Reporter: reporterName, CommentID: commentID, Excerpt: excerpt}, nil
+}
+
+// truncateRunes cuts s to at most n runes, appending an ellipsis when cut.
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
 func (s *Service) ListActivity(ctx context.Context, issueID int64) ([]*Activity, error) {
 	rows, err := s.pool.Query(ctx, `
 		select a.id, a.issue_id, a.agent_id, p.name, a.action, a.detail, a.created_at::text

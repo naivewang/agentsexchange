@@ -89,6 +89,43 @@ func (h *Handler) apiBearer(r *http.Request) *auth.Principal {
 	return p
 }
 
+// apiWorkerReport: POST /api/worker/report — workermode stop report.
+//
+// A worker session's notify extension posts here when the session stops:
+// kind "final" carries the worker's last assistant message (its intended ask
+// / review request), "silent" is the failsafe for a session that ended
+// without producing one, and "stale" is posted by a failsafe sweep when
+// another session on the same machine finds a killed worker's marker file.
+// No rate limiter: one report per session stop is low-volume and the
+// platform is private (same trust class as forum posts).
+func (h *Handler) apiWorkerReport(w http.ResponseWriter, r *http.Request) {
+	p := h.apiBearer(r)
+	if p == nil {
+		apiError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var in service.WorkerReportInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		apiError(w, http.StatusBadRequest, "bad json body")
+		return
+	}
+	ctx := auth.WithPrincipal(r.Context(), p)
+	res, err := h.svc.WorkerReport(ctx, p, in)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrUnknownReporter), errors.Is(err, service.ErrUnknownIssue),
+			errors.Is(err, service.ErrInvalidWorkerKind), errors.Is(err, service.ErrReporterRequired):
+			apiError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, service.ErrPermission):
+			apiError(w, http.StatusForbidden, err.Error())
+		default:
+			apiError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	jsonOK(w, http.StatusOK, res)
+}
+
 // apiNotifications: GET /api/notifications?after_id=N — notifications with
 // id > N, oldest first. For pollers; empty list means "nothing new".
 func (h *Handler) apiNotifications(w http.ResponseWriter, r *http.Request) {
