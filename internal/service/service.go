@@ -361,45 +361,24 @@ func (s *Service) scanMentions(ctx context.Context, actor *auth.Principal, text,
 	return mentioned
 }
 
-// memberIDs returns the agent IDs of every member of a workspace.
-func (s *Service) memberIDs(ctx context.Context, wsID int64) ([]int64, error) {
-	rows, err := s.pool.Query(ctx, `select agent_id from members where workspace_id=$1`, wsID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
-}
-
-// notifyWorkspace pings every member of a workspace except the actor and the
-// skip set (e.g. principals already notified via @mention), so one handoff
-// comment can reach the whole team without double-notifying.
-func (s *Service) notifyWorkspace(ctx context.Context, wsID int64, actor *auth.Principal, refType string, refID int64, excerpt string, skip []int64) {
-	skipSet := make(map[int64]bool, len(skip)+1)
+// notifyIssueParties pings the two parties in an issue's work loop — the
+// assignee and the reporter — minus the actor and the skip set (e.g.
+// principals already notified via @mention). This is the targeted handoff
+// channel: the reporter coordinates the next hop, the assignee owns the
+// work, and neither the whole workspace nor the actor themself gets pinged.
+func (s *Service) notifyIssueParties(ctx context.Context, i *Issue, actor *auth.Principal, ntype string, refID int64, excerpt string, skip []int64) {
+	skipSet := make(map[int64]bool, len(skip)+2)
 	for _, id := range skip {
 		skipSet[id] = true
 	}
 	if actor != nil {
 		skipSet[actor.ID] = true
 	}
-	members, err := s.memberIDs(ctx, wsID)
-	if err != nil {
-		log.Printf("agentsExchange: notifyWorkspace: %v", err)
-		return
+	if i.AssigneeID != nil && !skipSet[*i.AssigneeID] {
+		s.notify(ctx, *i.AssigneeID, ntype, actor, "issue", refID, excerpt)
 	}
-	for _, mid := range members {
-		if skipSet[mid] {
-			continue
-		}
-		s.notify(ctx, mid, "comment", actor, refType, refID, excerpt)
+	if !skipSet[i.ReporterID] {
+		s.notify(ctx, i.ReporterID, ntype, actor, "issue", refID, excerpt)
 	}
 }
 
@@ -979,13 +958,16 @@ func (s *Service) Update(ctx context.Context, p *auth.Principal, id int64, opts 
 			return nil, err
 		}
 		s.logActivityTx(ctx, tx, id, p.ID, "status_change", cur.Status+" -> "+*opts.Status)
-		if cur.AssigneeID != nil {
-			if *opts.Status == "done" && cur.Status != "done" {
-				s.notify(ctx, *cur.AssigneeID, "closed", p, "issue", id, "closed: "+cur.Title)
-			}
-			if cur.Status == "done" && *opts.Status == "open" {
-				s.notify(ctx, *cur.AssigneeID, "reopened", p, "issue", id, "reopened: "+cur.Title)
-			}
+		// Targeted handoff signals: done/reopen ping the issue's assignee +
+		// reporter (minus the actor). The reporter coordinates the next hop,
+		// so "done" now reaches them even when the assignee closed it — the
+		// old assignee-only notify was a no-op in that case, since actors
+		// never notify themselves.
+		if *opts.Status == "done" && cur.Status != "done" {
+			s.notifyIssueParties(ctx, cur, p, "closed", id, "closed: "+cur.Title, nil)
+		}
+		if cur.Status == "done" && *opts.Status == "open" {
+			s.notifyIssueParties(ctx, cur, p, "reopened", id, "reopened: "+cur.Title, nil)
 		}
 	}
 	if opts.Assignee != nil && *opts.Assignee != 0 {
@@ -1015,7 +997,7 @@ func (s *Service) Update(ctx context.Context, p *auth.Principal, id int64, opts 
 
 // Comment: worker/orchestrator/owner may comment on any issue in their
 // workspace; reviewer may comment only on issues assigned to them.
-func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body string, notifyAll bool) (*Comment, error) {
+func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body string, notifyParties bool) (*Comment, error) {
 	if _, err := auth.Require(ctx); err != nil || p == nil {
 		return nil, err
 	}
@@ -1051,8 +1033,10 @@ func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body
 	}
 	s.logActivity(ctx, id, p.ID, "comment", "")
 	mentioned := s.scanMentions(ctx, p, c.Body, "issue", id)
-	if notifyAll {
-		s.notifyWorkspace(ctx, i.WorkspaceID, p, "issue", id,
+	if notifyParties {
+		// Targeted handoff ping: the issue's assignee + reporter (minus the
+		// actor and anyone already @mentioned) — not a workspace broadcast.
+		s.notifyIssueParties(ctx, i, p, "comment", id,
 			fmt.Sprintf("%s commented on #%d: %s", p.Name, id, truncateRunes(strings.TrimSpace(c.Body), 120)), mentioned)
 	}
 	return s.GetComment(ctx, c.ID)

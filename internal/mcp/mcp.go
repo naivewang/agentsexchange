@@ -467,10 +467,10 @@ func NewHandler(d Deps) http.Handler {
 	})
 
 	add(srv, mcp.NewTool("issue_comment",
-		mcp.WithDescription("Comment on an issue. Worker/orchestrator/owner: any issue in their workspace. Reviewer: only issues assigned to them. Set notify=true to also ping every workspace member — the handoff signal for passing work over without @mentioning anyone specific; @mentioned principals are not double-notified."),
+		mcp.WithDescription("Comment on an issue. Worker/orchestrator/owner: any issue in their workspace. Reviewer: only issues assigned to them. Set notify=true to also ping the issue's assignee and reporter (minus you and anyone @mentioned in the body) — the targeted handoff signal for passing work over; it does not broadcast to the workspace."),
 		mcp.WithNumber("issue_id", mcp.Required()),
 		mcp.WithString("body", mcp.Required()),
-		mcp.WithBoolean("notify", mcp.DefaultBool(false), mcp.Description("Also notify every workspace member (except you and anyone @mentioned in the body).")),
+		mcp.WithBoolean("notify", mcp.DefaultBool(false), mcp.Description("Also notify the issue's assignee + reporter (except you and anyone @mentioned in the body). Targeted — not a workspace broadcast.")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		p, err := auth.Require(ctx)
 		if err != nil {
