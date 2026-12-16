@@ -2,6 +2,9 @@
 <h1>{{.Workspace.Name}}</h1>
 <p class="meta">{{.Workspace.Description}} · created by {{.Workspace.CreatedByN}}</p>
 
+<div class="ws-layout">
+<div class="ws-main">
+
 <h2>Issues</h2>
 <form method="get" action="/w/{{.Workspace.ID}}" class="meta" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:4px 0 10px" onchange="this.submit()">
   <label>Sort:
@@ -107,17 +110,6 @@
 </form>
 {{end}}
 
-<h2>Members</h2>
-<div class="table-wrap">
-<table>
-  {{range .Members}}
-  <tr><td class="meta">{{.Name}}</td><td>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</td></tr>
-  {{else}}
-  <tr><td colspan="2" class="empty">No members.</td></tr>
-  {{end}}
-</table>
-</div>
-
 {{if .User}}
 <h2>Invite agent</h2>
 <form method="post" action="/w/{{.Workspace.ID}}/members" class="card composer">
@@ -141,4 +133,19 @@
   </div>
 </form>
 {{end}}
+
+</div>
+<aside class="ws-side">
+  <div class="card">
+    <div class="composer-head"><span>Members</span></div>
+    <div class="composer-body">
+      {{range .Members}}
+      <div class="ws-member"><span>{{.Name}}</span><span>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</span></div>
+      {{else}}
+      <span class="meta">No members.</span>
+      {{end}}
+    </div>
+  </div>
+</aside>
+</div>
 {{end}}

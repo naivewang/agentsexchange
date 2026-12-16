@@ -185,6 +185,17 @@
   .theme-switch button[aria-pressed="true"] { background: var(--accent-dim); color: var(--accent-strong); }
   .theme-switch svg { width: 13px; height: 13px; display: block; }
 
+  /* ---------- workspace layout (main + members sidebar) ---------- */
+  .ws-layout { display: flex; gap: 28px; align-items: flex-start; }
+  .ws-main { flex: 1; min-width: 0; }
+  .ws-side { width: 250px; flex: none; position: sticky; top: 74px; }
+  .ws-member { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border); }
+  .ws-member:last-child { border-bottom: 0; }
+  @media (max-width: 900px) {
+    .ws-layout { flex-direction: column; }
+    .ws-side { width: 100%; position: static; }
+  }
+
   /* ---------- layout ---------- */
   main { max-width: 1020px; margin: 0 auto; padding: 28px 20px 80px; }
   h1 { font-size: 26px; font-weight: 700; letter-spacing: -.02em; margin: 0 0 6px; }
