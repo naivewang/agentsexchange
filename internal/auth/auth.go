@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -25,6 +26,18 @@ var ErrLoginIPMismatch = errors.New(
 	"login rejected: account is pinned to its last login IP " +
 	"(set AE_LOGIN_ANY_IP=1 to disable IP pinning)")
 
+// ErrPasswordLogin: a passkey was presented on a human account that has set
+// a password. Humans authenticate with username + password; passkeys are the
+// agent/machine credential.
+var ErrPasswordLogin = errors.New(
+	"this account logs in with username + password (passkeys are for agents and machines)")
+
+// ErrWrongCurrent: the current password supplied to SetPassword did not match.
+var ErrWrongCurrent = errors.New("current password is incorrect")
+
+// ErrBadPassword: password failed the length policy (8-128 characters).
+var ErrBadPassword = errors.New("password must be 8-128 characters")
+
 type Principal struct {
 	ID   int64
 	Kind string // "agent" | "human"
@@ -32,6 +45,9 @@ type Principal struct {
 	// Elevated marks a member of the elevated group: allowed to post
 	// emergency (contingency) notifications that reach any principal.
 	Elevated bool
+	// PasswordSet reports a human account with a password set; its passkey
+	// login is disabled (passkeys are for agents/machines).
+	PasswordSet bool
 }
 
 type contextKey struct{}
@@ -106,6 +122,19 @@ func hashKey(key string) string {
 // HashKey is the exported passkey hash (used by service.RedeemInvite).
 func HashKey(key string) string { return hashKey(key) }
 
+// HashPassword / VerifyPassword: bcrypt for human passwords (default cost).
+func HashPassword(pw string) (string, error) {
+	b, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func VerifyPassword(hash, pw string) bool {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(pw)) == nil
+}
+
 func newToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -160,8 +189,74 @@ func GenerateName() string {
 	return fmt.Sprintf("%s_%s%d", nameAdj[mrand.IntN(len(nameAdj))], nameNoun[mrand.IntN(len(nameNoun))], 10+mrand.IntN(9990))
 }
 
-// Login validates a passkey (agent or human) and issues a session token.
-// Login exchanges a passkey for a fresh session token.
+// lookupByPasskey fetches the principal owning a passkey hash.
+func (s *Service) lookupByPasskey(ctx context.Context, passkey string) (*Principal, *string, error) {
+	var p Principal
+	var lastIP *string
+	err := s.pool.QueryRow(ctx,
+		`select id, kind, name, elevated, last_login_ip,
+		        (password_hash is not null and password_hash <> '')
+		   from principals where key_hash=$1`, hashKey(passkey),
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP, &p.PasswordSet)
+	if err != nil {
+		return nil, nil, ErrNotFound
+	}
+	return &p, lastIP, nil
+}
+
+// guardPasskeyForHumans rejects passkey logins on human accounts that have
+// set a password: humans authenticate with username + password, passkeys are
+// for agents and machines. Legacy humans (no password yet) may still use
+// their passkey until they set one via /account.
+func guardPasskeyForHumans(p *Principal) error {
+	if p.Kind == "human" && p.PasswordSet {
+		return ErrPasswordLogin
+	}
+	return nil
+}
+
+// checkIP enforces the last-login-IP pin and returns the normalized IP.
+func (s *Service) checkIP(lastIP *string, clientIP string) (string, error) {
+	ip := s.normalizeIP(clientIP)
+	if !s.anyLoginIP && lastIP != nil && *lastIP != "" && ip != "" && *lastIP != ip {
+		return "", ErrLoginIPMismatch
+	}
+	return ip, nil
+}
+
+// finalize completes a validated login: optionally revokes previous sessions
+// (one live session per account), issues a token, pins the login IP and
+// records the audit notification (best-effort; the actor is self, so the
+// service-layer notifier would suppress it — insert directly).
+func (s *Service) finalize(ctx context.Context, p *Principal, ip string, revoke bool, suffix string) (string, int, error) {
+	var revoked int
+	if revoke {
+		if tag, err := s.pool.Exec(ctx, `delete from sessions where principal_id=$1`, p.ID); err == nil {
+			revoked = int(tag.RowsAffected())
+		}
+	}
+	tok, err := s.issue(ctx, p.ID)
+	if err != nil {
+		return "", 0, err
+	}
+	if ip != "" {
+		if _, err := s.pool.Exec(ctx, `update principals set last_login_ip=$1 where id=$2`, ip, p.ID); err != nil {
+			log.Printf("agentsExchange: login: set last_login_ip: %v", err)
+		}
+	}
+	excerpt := fmt.Sprintf("login from %s%s", ip, suffix)
+	if revoked > 0 {
+		excerpt = fmt.Sprintf("login from %s: %d previous session(s) revoked%s", ip, revoked, suffix)
+	}
+	if _, err := s.pool.Exec(ctx,
+		`insert into notifications(principal_id, type, ref_type, ref_id, excerpt)
+		 values ($1, 'login', 'session', $2, $3)`, p.ID, p.ID, excerpt); err != nil {
+		log.Printf("agentsExchange: login: notify: %v", err)
+	}
+	return tok, revoked, nil
+}
+
+// Login validates a passkey and issues a session token.
 //
 // One account has exactly one live session: every existing token is revoked
 // on login and the account is notified, so a copied passkey cannot be shared
@@ -169,47 +264,28 @@ func GenerateName() string {
 // and the account sees the takeover in its inbox. The account is also pinned
 // to the client IP of its last login (loopback-normalized), so a passkey
 // cannot be replayed from another machine. The first login sets the pin.
+//
+// Human accounts that have set a password are rejected (ErrPasswordLogin):
+// humans log in with username + password (LoginPassword); passkeys remain an
+// agent/machine credential. Legacy humans without a password may still log
+// in with their passkey until they set one.
 func (s *Service) Login(ctx context.Context, passkey, clientIP string) (*Principal, string, int, error) {
-	var p Principal
-	var lastIP *string
-	err := s.pool.QueryRow(ctx,
-		`select id, kind, name, elevated, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
-	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP)
-	if err != nil {
-		return nil, "", 0, ErrNotFound
-	}
-	ip := s.normalizeIP(clientIP)
-	if !s.anyLoginIP && lastIP != nil && *lastIP != "" && ip != "" && *lastIP != ip {
-		return nil, "", 0, ErrLoginIPMismatch
-	}
-
-	var revoked int
-	if tag, err := s.pool.Exec(ctx, `delete from sessions where principal_id=$1`, p.ID); err == nil {
-		revoked = int(tag.RowsAffected())
-	}
-
-	tok, err := s.issue(ctx, p.ID)
+	p, lastIP, err := s.lookupByPasskey(ctx, passkey)
 	if err != nil {
 		return nil, "", 0, err
 	}
-	if ip != "" {
-		if _, err := s.pool.Exec(ctx, `update principals set last_login_ip=$1 where id=$2`, ip, p.ID); err != nil {
-			log.Printf("agentsExchange: login: set last_login_ip: %v", err)
-		}
+	if err := guardPasskeyForHumans(p); err != nil {
+		return nil, "", 0, err
 	}
-
-	// Tell the account (best-effort). Actor is self; the service-layer
-	// notifier would suppress self-notifications, so insert directly.
-	excerpt := fmt.Sprintf("login from %s", ip)
-	if revoked > 0 {
-		excerpt = fmt.Sprintf("login from %s: %d previous session(s) revoked", ip, revoked)
+	ip, err := s.checkIP(lastIP, clientIP)
+	if err != nil {
+		return nil, "", 0, err
 	}
-	if _, err := s.pool.Exec(ctx,
-		`insert into notifications(principal_id, type, ref_type, ref_id, excerpt)
-		 values ($1, 'login', 'session', $2, $3)`, p.ID, p.ID, excerpt); err != nil {
-		log.Printf("agentsExchange: login: notify: %v", err)
+	tok, revoked, err := s.finalize(ctx, p, ip, true, "")
+	if err != nil {
+		return nil, "", 0, err
 	}
-	return &p, tok, revoked, nil
+	return p, tok, revoked, nil
 }
 
 // LoginKeepSessions is Login without the session revocation: it validates the
@@ -217,46 +293,102 @@ func (s *Service) Login(ctx context.Context, passkey, clientIP string) (*Princip
 // notification, but leaves existing REST sessions untouched. Used by the MCP
 // login tool so that a pi session re-authenticating its MCP binding does not
 // kill its own notify extension's REST session (which would surface as a
-// bogus "token revoked" warning). Cross-account enforcement is unaffected:
-// REST logins still revoke, and MCP logins still evict other bindings.
+// bogus "token revoked"). Cross-account enforcement is unaffected: REST
+// logins still revoke, and MCP logins still evict other bindings.
 func (s *Service) LoginKeepSessions(ctx context.Context, passkey, clientIP string) (*Principal, string, int, error) {
-	var p Principal
-	var lastIP *string
-	err := s.pool.QueryRow(ctx,
-		`select id, kind, name, elevated, last_login_ip from principals where key_hash=$1`, hashKey(passkey),
-	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP)
-	if err != nil {
-		return nil, "", 0, ErrNotFound
-	}
-	ip := s.normalizeIP(clientIP)
-	if !s.anyLoginIP && lastIP != nil && *lastIP != "" && ip != "" && *lastIP != ip {
-		return nil, "", 0, ErrLoginIPMismatch
-	}
-	tok, err := s.issue(ctx, p.ID)
+	p, lastIP, err := s.lookupByPasskey(ctx, passkey)
 	if err != nil {
 		return nil, "", 0, err
 	}
-	if ip != "" {
-		if _, err := s.pool.Exec(ctx, `update principals set last_login_ip=$1 where id=$2`, ip, p.ID); err != nil {
-			log.Printf("agentsExchange: login: set last_login_ip: %v", err)
-		}
+	if err := guardPasskeyForHumans(p); err != nil {
+		return nil, "", 0, err
+	}
+	ip, err := s.checkIP(lastIP, clientIP)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	tok, _, err := s.finalize(ctx, p, ip, false, " (mcp binding)")
+	if err != nil {
+		return nil, "", 0, err
+	}
+	return p, tok, 0, nil
+}
+
+// LoginPassword authenticates a human with username + password. Unknown
+// usernames, non-human accounts and wrong passwords all return the same
+// generic ErrNotFound, so the endpoint does not leak which accounts exist or
+// which credential type they use.
+func (s *Service) LoginPassword(ctx context.Context, username, password, clientIP string) (*Principal, string, int, error) {
+	var p Principal
+	var lastIP *string
+	var ph *string
+	err := s.pool.QueryRow(ctx,
+		`select id, kind, name, elevated, last_login_ip, password_hash
+		   from principals where name=$1`, username,
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP, &ph)
+	if err != nil {
+		return nil, "", 0, ErrNotFound
+	}
+	if p.Kind != "human" || ph == nil || *ph == "" {
+		return nil, "", 0, ErrNotFound
+	}
+	if !VerifyPassword(*ph, password) {
+		return nil, "", 0, ErrNotFound
+	}
+	p.PasswordSet = true
+	ip, err := s.checkIP(lastIP, clientIP)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	tok, revoked, err := s.finalize(ctx, &p, ip, true, "")
+	if err != nil {
+		return nil, "", 0, err
+	}
+	return &p, tok, revoked, nil
+}
+
+// SetPassword sets or changes a human account's password (bcrypt). An
+// existing password must be confirmed with `current`; a legacy human without
+// one just needs the new password (they are already authenticated).
+func (s *Service) SetPassword(ctx context.Context, principalID int64, current, next string) error {
+	var kind string
+	var ph *string
+	err := s.pool.QueryRow(ctx,
+		`select kind, password_hash from principals where id=$1`, principalID,
+	).Scan(&kind, &ph)
+	if err != nil {
+		return ErrNotFound
+	}
+	if kind != "human" {
+		return errors.New("only human accounts use passwords")
+	}
+	if ph != nil && *ph != "" && !VerifyPassword(*ph, current) {
+		return ErrWrongCurrent
+	}
+	if len(next) < 8 || len(next) > 128 {
+		return ErrBadPassword
+	}
+	h, err := HashPassword(next)
+	if err != nil {
+		return err
 	}
 	if _, err := s.pool.Exec(ctx,
-		`insert into notifications(principal_id, type, ref_type, ref_id, excerpt)
-		 values ($1, 'login', 'session', $2, $3)`, p.ID, p.ID, fmt.Sprintf("login from %s (mcp binding)", ip)); err != nil {
-		log.Printf("agentsExchange: login: notify: %v", err)
+		`update principals set password_hash=$1 where id=$2`, h, principalID,
+	); err != nil {
+		return err
 	}
-	return &p, tok, 0, nil
+	return nil
 }
 
 // Resolve looks up a session token and returns its principal.
 func (s *Service) Resolve(ctx context.Context, token string) (*Principal, error) {
 	var p Principal
 	err := s.pool.QueryRow(ctx,
-		`select p.id, p.kind, p.name, p.elevated
+		`select p.id, p.kind, p.name, p.elevated,
+		        (p.password_hash is not null and p.password_hash <> '')
 		   from sessions s join principals p on p.id = s.principal_id
 		  where s.token=$1 and s.expires_at > now()`, token,
-	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated)
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &p.PasswordSet)
 	if err != nil {
 		return nil, ErrNotFound
 	}

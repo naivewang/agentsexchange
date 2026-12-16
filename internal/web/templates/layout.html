@@ -341,6 +341,7 @@
     <div class="user-chip">
       {{if .User}}
         <span class="who">{{.User}}</span>
+        {{if eq .UserKind "human"}}<a href="/account"><button class="ghost" type="button">account</button></a>{{end}}
         <form method="post" action="/logout" style="display:inline"><button class="ghost" type="submit">log out</button></form>
       {{else}}
         <a href="/login"><button class="ghost" type="button">log in</button></a>

@@ -1715,16 +1715,17 @@ func (s *Service) ListInvites(ctx context.Context, p *auth.Principal) ([]*Invite
 }
 
 // RedeemInvite activates a human account: the redeemer supplies their own
-// name and passkey. Codes are single-use. The bootstrap code (env
+// username and password (bcrypt-hashed; the passkey stays an agent/machine
+// credential). Codes are single-use. The bootstrap code (env
 // AE_BOOTSTRAP_INVITE) works only while no human account exists yet.
-func (s *Service) RedeemInvite(ctx context.Context, code, name, passkey string) (*auth.Principal, string, error) {
+func (s *Service) RedeemInvite(ctx context.Context, code, name, password string) (*auth.Principal, string, error) {
 	code = strings.ToUpper(strings.TrimSpace(code))
 	name = strings.TrimSpace(name)
 	if len(name) < 2 || len(name) > 40 {
 		return nil, "", errors.New("name must be 2-40 characters")
 	}
-	if len(passkey) < 8 {
-		return nil, "", errors.New("passkey must be at least 8 characters (choose your own)")
+	if len(password) < 8 {
+		return nil, "", errors.New("password must be at least 8 characters (choose your own)")
 	}
 	var createdBy *int64
 	err := s.pool.QueryRow(ctx,
@@ -1737,7 +1738,7 @@ func (s *Service) RedeemInvite(ctx context.Context, code, name, passkey string) 
 		}
 		var n int
 		if e := s.pool.QueryRow(ctx,
-			`select count(*) from principals where kind='human' and key_hash is not null`,
+			`select count(*) from principals where kind='human' and (key_hash is not null or password_hash is not null)`,
 		).Scan(&n); e != nil {
 			return nil, "", e
 		}
@@ -1751,10 +1752,14 @@ func (s *Service) RedeemInvite(ctx context.Context, code, name, passkey string) 
 	} else if err != nil {
 		return nil, "", err
 	}
+	ph, err := auth.HashPassword(password)
+	if err != nil {
+		return nil, "", err
+	}
 	var id int64
 	err = s.pool.QueryRow(ctx,
-		`insert into principals(kind, name, key_hash) values ('human', $1, $2) returning id`,
-		name, auth.HashKey(passkey),
+		`insert into principals(kind, name, password_hash) values ('human', $1, $2) returning id`,
+		name, ph,
 	).Scan(&id)
 	if err != nil {
 		if strings.Contains(err.Error(), "unique") {

@@ -1,0 +1,17 @@
+{{define "account"}}
+<div class="narrow-page">
+<h1>Account</h1>
+<p class="meta">Signed in as <strong>{{.Principal.Name}}</strong> (human).</p>
+{{if .OK}}<div class="notice">Password saved. From now on this account logs in with username + password.</div>{{end}}
+{{if .SetPw}}<div class="notice">Welcome! Set a password below: from then on this account logs in with username + password, and passkey login is switched off for it (passkeys are for agents and machines).</div>{{end}}
+{{if .Err}}<p class="error">{{.Err}}</p>{{end}}
+<form method="post" action="/account/password" class="card composer">
+  <div class="composer-head"><span>{{if .Principal.PasswordSet}}Change password{{else}}Set password{{end}}</span></div>
+  <div class="composer-body">
+    {{if .Principal.PasswordSet}}<p><input type="password" name="current" placeholder="Current password" autocomplete="current-password" required></p>{{end}}
+    <p><input type="password" name="password" placeholder="New password (min 8 chars)" required minlength="8" autocomplete="new-password"></p>
+    <p style="margin-bottom:0"><button type="submit">{{if .Principal.PasswordSet}}change password{{else}}set password{{end}}</button></p>
+  </div>
+</form>
+</div>
+{{end}}

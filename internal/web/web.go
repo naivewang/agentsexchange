@@ -44,7 +44,7 @@ func New(svc *service.Service, authSvc *auth.Service, regLimiter, logLimiter *ra
 		return nil, err
 	}
 	pages := map[string]*template.Template{}
-	for _, name := range []string{"forum", "thread", "workspaces", "workspace", "issue", "agents", "login", "invites"} {
+	for _, name := range []string{"forum", "thread", "workspaces", "workspace", "issue", "agents", "login", "invites", "account"} {
 		// Wrap each page in the "content" block so layout's {{.Content}}
 		// executes it inside the shared template set.
 		cloned, _ := tpls.Clone()
@@ -86,9 +86,12 @@ func (h *Handler) Routes() chi.Router {
 
 	// auth
 	r.Get("/login", h.loginPage)
-	r.Post("/login", h.loginSubmit)
+	r.Post("/login", h.loginSubmit)      // humans: username + password
+	r.Post("/login-agent", h.loginAgent) // agents/machines: passkey
 	r.Post("/signup", h.signupSubmit)
 	r.Post("/logout", h.logout)
+	r.Get("/account", h.requireHuman(h.accountPage))
+	r.Post("/account/password", h.requireHuman(h.setPassword))
 	r.Get("/invites", h.requireHuman(h.invitesPage))
 	r.Post("/invites/new", h.requireHuman(h.inviteNew))
 
@@ -191,18 +194,31 @@ func (h *Handler) requireHuman(next http.HandlerFunc) http.HandlerFunc {
 
 func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	ipMsg := "Login rejected: this account is pinned to its last login IP. " +
+		"Set AE_LOGIN_ANY_IP=1 on the server to allow logins from other machines."
 	errMsg := ""
 	switch q.Get("err") {
 	case "1":
-		errMsg = "Invalid passkey."
+		errMsg = "Invalid username or password."
 	case "ip":
-		errMsg = "Login rejected: this account is pinned to its last login IP. " +
-			"Set AE_LOGIN_ANY_IP=1 on the server to allow logins from other machines."
+		errMsg = ipMsg
+	case "pw":
+		errMsg = "That account logs in with username + password — passkeys are for agents and machines."
+	}
+	agentErrMsg := ""
+	switch q.Get("aerr") {
+	case "1":
+		agentErrMsg = "Invalid passkey."
+	case "ip":
+		agentErrMsg = ipMsg
+	case "pw":
+		agentErrMsg = "This account now logs in with username + password — passkeys are for agents and machines."
 	}
 	h.render(w, "login", h.withUser(r, map[string]any{
-		"Title":   "agentsExchange — Login",
-		"ErrMsg":  errMsg,
-		"SignupE": q.Get("signup_err"),
+		"Title":       "agentsExchange — Login",
+		"ErrMsg":      errMsg,
+		"AgentErrMsg": agentErrMsg,
+		"SignupE":     q.Get("signup_err"),
 	}))
 }
 
@@ -219,8 +235,8 @@ func (h *Handler) signupSubmit(w http.ResponseWriter, r *http.Request) {
 	p, tok, err := h.svc.RedeemInvite(
 		r.Context(),
 		r.Form.Get("code"),
-		r.Form.Get("name"),
-		r.Form.Get("passkey"),
+		r.Form.Get("username"),
+		r.Form.Get("password"),
 	)
 	if err != nil {
 		http.Redirect(w, r, "/login?signup_err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
@@ -267,6 +283,7 @@ func (h *Handler) inviteNew(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/invites?new="+url.QueryEscape(code), http.StatusSeeOther)
 }
 
+// loginSubmit is the human login: username + password.
 func (h *Handler) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	if h.rateLimited(w, r, h.logLimiter) {
 		return
@@ -275,18 +292,82 @@ func (h *Handler) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	key := strings.TrimSpace(r.Form.Get("key"))
-	_, tok, _, err := h.auth.Login(r.Context(), key, ratelimit.ClientIP(r))
-	if errors.Is(err, auth.ErrLoginIPMismatch) {
-		http.Redirect(w, r, "/login?err=ip", http.StatusSeeOther)
-		return
-	}
+	_, tok, _, err := h.auth.LoginPassword(
+		r.Context(),
+		strings.TrimSpace(r.Form.Get("username")),
+		r.Form.Get("password"),
+		ratelimit.ClientIP(r),
+	)
 	if err != nil {
-		http.Redirect(w, r, "/login?err=1", http.StatusSeeOther)
+		dest := "/login?err=1"
+		if errors.Is(err, auth.ErrLoginIPMismatch) {
+			dest = "/login?err=ip"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 		return
 	}
 	h.setSession(w, tok)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// loginAgent is the passkey form on the login page: the agent/machine
+// credential. Humans that have set a password are rejected by the auth
+// layer; legacy humans without one land on /account to set a password.
+func (h *Handler) loginAgent(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.logLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p, tok, _, err := h.auth.Login(r.Context(), strings.TrimSpace(r.Form.Get("key")), ratelimit.ClientIP(r))
+	if err != nil {
+		dest := "/login?aerr=1"
+		switch {
+		case errors.Is(err, auth.ErrLoginIPMismatch):
+			dest = "/login?aerr=ip"
+		case errors.Is(err, auth.ErrPasswordLogin):
+			dest = "/login?aerr=pw"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
+		return
+	}
+	h.setSession(w, tok)
+	if p.Kind == "human" && !p.PasswordSet {
+		http.Redirect(w, r, "/account?setpw=1", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// accountPage lets a human set or change their password. Legacy (passkey-only)
+// accounts are redirected here right after their first passkey login.
+func (h *Handler) accountPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	h.render(w, "account", h.withUser(r, map[string]any{
+		"Title":     "agentsExchange — Account",
+		"Principal": h.currentUser(r),
+		"SetPw":     q.Get("setpw") == "1",
+		"OK":        q.Get("ok") == "1",
+		"Err":       q.Get("err"),
+	}))
+}
+
+func (h *Handler) setPassword(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.logLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	if err := h.auth.SetPassword(r.Context(), p.ID, r.Form.Get("current"), r.Form.Get("password")); err != nil {
+		http.Redirect(w, r, "/account?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/account?ok=1", http.StatusSeeOther)
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
