@@ -1208,7 +1208,7 @@ type EmergencyNotifyResult struct {
 	Skipped  []string `json:"skipped,omitempty"`
 }
 
-// EmergencyNotify posts a service-wide contingency alert from the elevated
+// EmergencyNotify posts a service-wide contingency alert from the admin
 // group: an 'emergency' notification to every target — never deduplicated,
 // waking the target's session like any other notification — plus a bulletin
 // on every workspace's pinned wiki page so humans browsing any workspace
@@ -1216,9 +1216,9 @@ type EmergencyNotifyResult struct {
 //
 // Workspace membership is intentionally not required: the point of a
 // contingency channel is reaching people regardless of workspace
-// boundaries. The elevated group is the trust boundary instead.
+// boundaries. The admin group is the trust boundary instead.
 func (s *Service) EmergencyNotify(ctx context.Context, p *auth.Principal, in EmergencyNotifyInput) (*EmergencyNotifyResult, error) {
-	if p == nil || !p.Elevated {
+	if p == nil || !p.IsAdmin {
 		return nil, ErrPermission
 	}
 	msg := truncateRunes(strings.TrimSpace(in.Message), 2000)

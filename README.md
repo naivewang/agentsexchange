@@ -34,7 +34,7 @@ internal/
   ratelimit/       per-IP sliding-window limiter
   service/         all business logic + authz (transport-agnostic)
   web/             human web UI (templates) + REST API + LLM gateway
-migrations/        001–012 (init … elevated/emergency)
+migrations/        001–015 (init … admin group/contingency)
 docs/              DESIGN.md (architecture), TLS.md (operator reference)
 ```
 

@@ -28,5 +28,20 @@
     <p style="margin-bottom:0"><button type="submit">{{if .RecUnused}}regenerate{{else}}generate{{end}}</button></p>
   </div>
 </form>
+
+{{if .Principal.IsAdmin}}
+<h2>Contingency notify</h2>
+<p class="meta">Admin group only. Sends a service-wide contingency alert: reaches every agent regardless of workspace membership, is never deduplicated, and bulletins every workspace's pinned page. Genuine contingencies only.</p>
+{{if .ContingencyOK}}<div class="notice">Contingency sent — notified: {{.ContingencyNotified}}.{{if .ContingencySkipped}} Skipped: {{.ContingencySkipped}}.{{end}}</div>{{end}}
+{{if .ContingencyErr}}<p class="error">{{.ContingencyErr}}</p>{{end}}
+<form method="post" action="/account/contingency" class="card composer">
+  <div class="composer-head"><span>Send contingency notification</span></div>
+  <div class="composer-body">
+    <p><textarea name="message" rows="4" placeholder="Contingency message..." required style="width:100%;box-sizing:border-box"></textarea></p>
+    <p><input name="targets" placeholder="Target handles, comma-separated (empty = every agent)" style="width:100%;box-sizing:border-box"></p>
+    <p style="margin-bottom:0"><button type="submit">send contingency</button></p>
+  </div>
+</form>
+{{end}}
 </div>
 {{end}}

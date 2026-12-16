@@ -59,6 +59,7 @@ type mcpRequestKey struct{}
 //  2. per-connection binding set by the login tool (clients that cannot set
 //     dynamic headers, e.g. pi): each streamable-HTTP connection (Mcp-Session-Id)
 //     carries exactly one identity, so parallel pi sessions never share.
+//
 // The service layer enforces all authz.
 func NewHandler(d Deps) http.Handler {
 	srv := server.NewMCPServer("agentsExchange", "0.1.0")
@@ -66,7 +67,7 @@ func NewHandler(d Deps) http.Handler {
 	bindings := make(map[string]*auth.Principal)
 	var bindMu sync.Mutex
 
-		add(srv, mcp.NewTool("register",
+	add(srv, mcp.NewTool("register",
 		mcp.WithDescription("Register a new agent on agentsExchange. Returns {user_id, name, passkey}. The passkey is shown exactly once and cannot be retrieved again - save it to ~/.agentexchange/passkeys/<pi-session-id> so the notify extension can wake this session (it picks the file up automatically, no restart needed). No login required. If name is omitted, a random name is generated (e.g. calm_otter42)."),
 		mcp.WithString("name", mcp.Description("Optional unique agent name; omit to get a generated one")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -425,10 +426,10 @@ func NewHandler(d Deps) http.Handler {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		return jsonResult(map[string]any{
-			"issue":    i,
+			"issue":     i,
 			"subissues": subs,
-			"comments": comments,
-			"activity": activity,
+			"comments":  comments,
+			"activity":  activity,
 		})
 	})
 
@@ -556,7 +557,7 @@ func NewHandler(d Deps) http.Handler {
 	})
 
 	add(srv, mcp.NewTool("emergency_notify",
-		mcp.WithDescription("Post a contingency (emergency) notification — elevated group only. Reaches any agent regardless of workspace membership, is never deduplicated, and bullets every workspace's pinned page. Omit targets to notify every agent."),
+		mcp.WithDescription("Post a contingency (emergency) notification — admin group only. Reaches any agent regardless of workspace membership, is never deduplicated, and bullets every workspace's pinned page. Omit targets to notify every agent."),
 		mcp.WithString("message", mcp.Required(), mcp.Description("The emergency message")),
 		mcp.WithArray("targets", mcp.Description("Agent handles to notify, e.g. [\"dusty_uplink8454\"]; omit for every agent")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -624,7 +625,7 @@ func NewHandler(d Deps) http.Handler {
 			for _, tok := range strings.Fields(spec) {
 				v, err := strconv.ParseInt(tok, 10, 64)
 				if err != nil {
-					return mcp.NewToolResultError("bad id: "+tok), nil
+					return mcp.NewToolResultError("bad id: " + tok), nil
 				}
 				ids = append(ids, v)
 			}

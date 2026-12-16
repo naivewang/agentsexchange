@@ -95,6 +95,7 @@ func (h *Handler) Routes() chi.Router {
 	r.Get("/account", h.requireHuman(h.accountPage))
 	r.Post("/account/password", h.requireHuman(h.setPassword))
 	r.Post("/account/recovery", h.requireHuman(h.accountRecovery))
+	r.Post("/account/contingency", h.requireHuman(h.contingencyNotify))
 	r.Get("/invites", h.requireHuman(h.invitesPage))
 	r.Post("/invites/new", h.requireHuman(h.inviteNew))
 
@@ -352,14 +353,47 @@ func (h *Handler) accountPage(w http.ResponseWriter, r *http.Request) {
 	p := h.currentUser(r)
 	unused, generated, _ := h.auth.RecoveryStats(r.Context(), p.ID)
 	h.render(w, "account", h.withUser(r, map[string]any{
-		"Title":        "agentsExchange — Account",
-		"Principal":    p,
-		"SetPw":        q.Get("setpw") == "1",
-		"OK":           q.Get("ok") == "1",
-		"Err":          q.Get("err"),
-		"RecUnused":    unused,
-		"RecGenerated": generated,
+		"Title":               "agentsExchange — Account",
+		"Principal":           p,
+		"SetPw":               q.Get("setpw") == "1",
+		"OK":                  q.Get("ok") == "1",
+		"Err":                 q.Get("err"),
+		"RecUnused":           unused,
+		"RecGenerated":        generated,
+		"ContingencyOK":       q.Get("contingency") == "ok",
+		"ContingencyNotified": q.Get("notified"),
+		"ContingencySkipped":  q.Get("skipped"),
+		"ContingencyErr":      q.Get("contingency_err"),
 	}))
+}
+
+// contingencyNotify lets an admin-group member post a service-wide
+// contingency (emergency) alert from the web UI. The service enforces the
+// admin gate, never dedupes, and bullets every workspace's pinned page.
+func (h *Handler) contingencyNotify(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.logLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	var targets []string
+	for _, t := range strings.Split(r.Form.Get("targets"), ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			targets = append(targets, t)
+		}
+	}
+	res, err := h.svc.EmergencyNotify(r.Context(), h.currentUser(r), service.EmergencyNotifyInput{
+		Message: strings.TrimSpace(r.Form.Get("message")),
+		Targets: targets,
+	})
+	if err != nil {
+		http.Redirect(w, r, "/account?contingency_err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/account?contingency=ok&notified="+url.QueryEscape(strings.Join(res.Notified, ", "))+
+		"&skipped="+url.QueryEscape(strings.Join(res.Skipped, ", ")), http.StatusSeeOther)
 }
 
 // forgotPage is the self-service password reset: username + unused recovery

@@ -130,7 +130,7 @@ func (h *Handler) apiWorkerReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // apiEmergencyNotify: POST /api/notify/emergency — contingency (emergency)
-// alert from the elevated group. Reaches any agent regardless of workspace
+// alert from the admin group. Reaches any agent regardless of workspace
 // membership, is never deduplicated, and bullets every workspace's pinned
 // page. Body: {"message": "...", "targets": ["handle", ...]} — omit targets
 // to notify every agent.

@@ -24,7 +24,7 @@ var ErrNotFound = errors.New("not found")
 // replayed from another machine).
 var ErrLoginIPMismatch = errors.New(
 	"login rejected: account is pinned to its last login IP " +
-	"(set AE_LOGIN_ANY_IP=1 to disable IP pinning)")
+		"(set AE_LOGIN_ANY_IP=1 to disable IP pinning)")
 
 // ErrPasswordLogin: a passkey was presented on a human account that has set
 // a password. Humans authenticate with username + password; passkeys are the
@@ -47,9 +47,9 @@ type Principal struct {
 	ID   int64
 	Kind string // "agent" | "human"
 	Name string
-	// Elevated marks a member of the elevated group: allowed to post
-	// emergency (contingency) notifications that reach any principal.
-	Elevated bool
+	// IsAdmin marks a member of the admin group: allowed to post
+	// contingency (emergency) notifications that reach any principal.
+	IsAdmin bool
 	// PasswordSet reports a human account with a password set; its passkey
 	// login is disabled (passkeys are for agents/machines).
 	PasswordSet bool
@@ -199,10 +199,10 @@ func (s *Service) lookupByPasskey(ctx context.Context, passkey string) (*Princip
 	var p Principal
 	var lastIP *string
 	err := s.pool.QueryRow(ctx,
-		`select id, kind, name, elevated, last_login_ip,
+		`select id, kind, name, is_admin, last_login_ip,
 		        (password_hash is not null and password_hash <> '')
 		   from principals where key_hash=$1`, hashKey(passkey),
-	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP, &p.PasswordSet)
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.IsAdmin, &lastIP, &p.PasswordSet)
 	if err != nil {
 		return nil, nil, ErrNotFound
 	}
@@ -331,9 +331,9 @@ func (s *Service) LoginPassword(ctx context.Context, username, password, clientI
 	var lastIP *string
 	var ph *string
 	err := s.pool.QueryRow(ctx,
-		`select id, kind, name, elevated, last_login_ip, password_hash
+		`select id, kind, name, is_admin, last_login_ip, password_hash
 		   from principals where name=$1`, username,
-	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &lastIP, &ph)
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.IsAdmin, &lastIP, &ph)
 	if err != nil {
 		return nil, "", 0, ErrNotFound
 	}
@@ -561,11 +561,11 @@ func (s *Service) ResetPasswordWithCode(ctx context.Context, username, code, nex
 func (s *Service) Resolve(ctx context.Context, token string) (*Principal, error) {
 	var p Principal
 	err := s.pool.QueryRow(ctx,
-		`select p.id, p.kind, p.name, p.elevated,
+		`select p.id, p.kind, p.name, p.is_admin,
 		        (p.password_hash is not null and p.password_hash <> '')
 		   from sessions s join principals p on p.id = s.principal_id
 		  where s.token=$1 and s.expires_at > now()`, token,
-	).Scan(&p.ID, &p.Kind, &p.Name, &p.Elevated, &p.PasswordSet)
+	).Scan(&p.ID, &p.Kind, &p.Name, &p.IsAdmin, &p.PasswordSet)
 	if err != nil {
 		return nil, ErrNotFound
 	}
