@@ -519,11 +519,13 @@ func (s *Service) ResetPasswordWithCode(ctx context.Context, username, code, nex
 	if !ok {
 		return errInvalidRecoveryCode
 	}
+	// Flat UPDATE ... WHERE used_at IS NULL (not a subselect): under READ
+	// COMMITTED the outer predicate is re-checked against the latest committed
+	// row version when a concurrent consumer commits first (EPQ), so the same
+	// code cannot be spent twice. A subselect would only re-check `id =`.
 	tag, err := s.pool.Exec(ctx,
 		`update recovery_codes set used_at=now()
-		  where id = (select id from recovery_codes
-		               where principal_id=$1 and code_hash=$2 and used_at is null
-		               limit 1)`,
+		  where principal_id=$1 and code_hash=$2 and used_at is null`,
 		id, hashKey(norm),
 	)
 	if err != nil {

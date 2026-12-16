@@ -24,7 +24,7 @@
 <form method="post" action="/account/recovery" class="card composer">
   <div class="composer-head"><span>{{if .RecUnused}}Regenerate recovery codes{{else}}Generate recovery codes{{end}}</span></div>
   <div class="composer-body">
-    <p><input type="password" name="current" placeholder="Current password" autocomplete="current-password" required></p>
+    {{if .Principal.PasswordSet}}<p><input type="password" name="current" placeholder="Current password" autocomplete="current-password" required></p>{{else}}<p><input type="password" name="current" placeholder="No password set yet — leave blank" autocomplete="off"></p>{{end}}
     <p style="margin-bottom:0"><button type="submit">{{if .RecUnused}}regenerate{{else}}generate{{end}}</button></p>
   </div>
 </form>
