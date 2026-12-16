@@ -30,7 +30,7 @@ type Config struct {
 	// LLM gateway (OpenAI-compatible): /v1/chat/completions + /v1/models for
 	// platform-token holders, and the same upstream powers server-side
 	// features (page compaction). BaseURL empty = disabled.
-	LLMBaseURL string // AE_LLM_BASE_URL, e.g. http://10.0.0.78:8080/v1
+	LLMBaseURL string // AE_LLM_BASE_URL, e.g. http://llm-host:8080/v1
 	LLMAPIKey  string // AE_LLM_API_KEY ("none"/"" for local servers)
 	LLMModel   string // AE_LLM_MODEL; empty = resolve from the upstream
 	// LLMTimeout per request (AE_LLM_TIMEOUT seconds, default 300 — reasoning

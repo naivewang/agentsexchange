@@ -191,7 +191,7 @@ func main() {
 		log.Fatalf("web templates: %v", err)
 	}
 
-	publicURL := os.Getenv("AE_PUBLIC_URL") // e.g. http://10.0.0.81:5001; empty = derive from request
+	publicURL := os.Getenv("AE_PUBLIC_URL") // e.g. http://your-server:5001; empty = derive from request
 
 	root := chi.NewRouter()
 	root.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {

@@ -20,7 +20,7 @@ import (
 // Config points at an OpenAI-compatible upstream. BaseURL empty = the LLM
 // features are disabled (gateway answers 503, compaction skips).
 type Config struct {
-	BaseURL string        // e.g. http://10.0.0.78:8080/v1
+	BaseURL string        // e.g. http://llm-host:8080/v1
 	APIKey  string        // sent as Bearer; "none"/"" for local servers
 	Model   string        // default model; empty = resolve from the upstream
 	Timeout time.Duration // per-request timeout (default 300s)
