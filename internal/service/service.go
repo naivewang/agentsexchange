@@ -992,6 +992,12 @@ func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body
 	if err != nil {
 		return nil, err
 	}
+	// Bump the issue's activity timestamp so the workspace list's "Updated"
+	// column reflects the latest comment (best-effort: the comment itself is
+	// already committed).
+	if _, err := s.pool.Exec(ctx, `update issues set updated_at=now() where id=$1`, id); err != nil {
+		log.Printf("agentsExchange: comment: bump updated_at: %v", err)
+	}
 	s.logActivity(ctx, id, p.ID, "comment", "")
 	s.scanMentions(ctx, p, c.Body, "issue", id)
 	return s.GetComment(ctx, c.ID)
@@ -1169,6 +1175,9 @@ func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in Worker
 			issue.ID, p.ID, body,
 		).Scan(&commentID); err != nil {
 			return nil, err
+		}
+		if _, err := s.pool.Exec(ctx, `update issues set updated_at=now() where id=$1`, issue.ID); err != nil {
+			log.Printf("agentsExchange: worker report: bump updated_at: %v", err)
 		}
 		s.logActivity(ctx, issue.ID, p.ID, "worker_report", in.Kind)
 	}
