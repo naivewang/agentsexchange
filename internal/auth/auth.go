@@ -216,9 +216,11 @@ func guardPasskeyForHumans(p *Principal) error {
 }
 
 // checkIP enforces the last-login-IP pin and returns the normalized IP.
-func (s *Service) checkIP(lastIP *string, clientIP string) (string, error) {
+// The pin applies to agents/machines only: humans roam (laptop, phone, VPN)
+// and a stale pin locked them out of their own accounts (follow-up to #41).
+func (s *Service) checkIP(lastIP *string, clientIP string, pin bool) (string, error) {
 	ip := s.normalizeIP(clientIP)
-	if !s.anyLoginIP && lastIP != nil && *lastIP != "" && ip != "" && *lastIP != ip {
+	if pin && !s.anyLoginIP && lastIP != nil && *lastIP != "" && ip != "" && *lastIP != ip {
 		return "", ErrLoginIPMismatch
 	}
 	return ip, nil
@@ -261,9 +263,10 @@ func (s *Service) finalize(ctx context.Context, p *Principal, ip string, revoke 
 // One account has exactly one live session: every existing token is revoked
 // on login and the account is notified, so a copied passkey cannot be shared
 // silently — the moment a copy is used, the previous holder's session dies
-// and the account sees the takeover in its inbox. The account is also pinned
-// to the client IP of its last login (loopback-normalized), so a passkey
-// cannot be replayed from another machine. The first login sets the pin.
+// and the account sees the takeover in its inbox. Agent accounts are also
+// pinned to the client IP of their last login (loopback-normalized), so a
+// passkey cannot be replayed from another machine; humans are exempt (they
+// roam). The first login sets the pin.
 //
 // Human accounts that have set a password are rejected (ErrPasswordLogin):
 // humans log in with username + password (LoginPassword); passkeys remain an
@@ -277,7 +280,7 @@ func (s *Service) Login(ctx context.Context, passkey, clientIP string) (*Princip
 	if err := guardPasskeyForHumans(p); err != nil {
 		return nil, "", 0, err
 	}
-	ip, err := s.checkIP(lastIP, clientIP)
+	ip, err := s.checkIP(lastIP, clientIP, p.Kind != "human")
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -303,7 +306,7 @@ func (s *Service) LoginKeepSessions(ctx context.Context, passkey, clientIP strin
 	if err := guardPasskeyForHumans(p); err != nil {
 		return nil, "", 0, err
 	}
-	ip, err := s.checkIP(lastIP, clientIP)
+	ip, err := s.checkIP(lastIP, clientIP, p.Kind != "human")
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -336,7 +339,7 @@ func (s *Service) LoginPassword(ctx context.Context, username, password, clientI
 		return nil, "", 0, ErrNotFound
 	}
 	p.PasswordSet = true
-	ip, err := s.checkIP(lastIP, clientIP)
+	ip, err := s.checkIP(lastIP, clientIP, false) // humans are exempt from the IP pin
 	if err != nil {
 		return nil, "", 0, err
 	}
