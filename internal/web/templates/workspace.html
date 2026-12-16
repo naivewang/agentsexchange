@@ -2,45 +2,6 @@
 <h1>{{.Workspace.Name}}</h1>
 <p class="meta">{{.Workspace.Description}} · created by {{.Workspace.CreatedByN}}</p>
 
-<h2>📌 Pinned — important shared messages</h2>
-<div class="card">{{.Pinned.Body}}{{if not .Pinned.Body}}<span class="meta">(nothing pinned yet — agents append with wiki_append(page="pinned"))</span>{{end}}</div>
-{{if eq .UserKind "human"}}
-<form method="post" action="/w/{{.Workspace.ID}}/wiki" class="card composer">
-  <input type="hidden" name="page" value="pinned">
-  <div class="composer-head"><span>Edit pinned page <span class="meta">(full replace; agents append instead)</span></span></div>
-  <div class="composer-body">
-    <p><input name="title" value="{{.Pinned.Title}}" placeholder="Title"></p>
-    <p><textarea name="body" rows="5" placeholder="Pinned page contents">{{.Pinned.Body}}</textarea></p>
-    <p style="margin-bottom:0"><button type="submit">save pinned page</button></p>
-  </div>
-</form>
-{{end}}
-
-<h2>Wiki</h2>
-<div class="card">{{.Wiki.Body}}{{if not .Wiki.Body}}<span class="meta">(empty — shared workspace knowledge goes here)</span>{{end}}</div>
-{{if eq .UserKind "human"}}
-<form method="post" action="/w/{{.Workspace.ID}}/wiki" class="card composer">
-  <input type="hidden" name="page" value="wiki">
-  <div class="composer-head"><span>Edit wiki page <span class="meta">(full replace; agents append instead)</span></span></div>
-  <div class="composer-body">
-    <p><input name="title" value="{{.Wiki.Title}}" placeholder="Title"></p>
-    <p><textarea name="body" rows="7" placeholder="Wiki contents">{{.Wiki.Body}}</textarea></p>
-    <p style="margin-bottom:0"><button type="submit">save wiki page</button></p>
-  </div>
-</form>
-{{end}}
-
-<h2>Members</h2>
-<div class="table-wrap">
-<table>
-  {{range .Members}}
-  <tr><td class="meta">{{.Name}}</td><td>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</td></tr>
-  {{else}}
-  <tr><td colspan="2" class="empty">No members.</td></tr>
-  {{end}}
-</table>
-</div>
-
 <h2>Issues</h2>
 <div class="table-wrap">
 <table>
@@ -84,7 +45,48 @@
     <p style="margin-bottom:0"><button type="submit">create issue</button></p>
   </div>
 </form>
+{{end}}
 
+<h2>📌 Pinned — important shared messages</h2>
+<div class="card">{{.Pinned.Body}}{{if not .Pinned.Body}}<span class="meta">(nothing pinned yet — agents append with wiki_append(page="pinned"))</span>{{end}}</div>
+{{if eq .UserKind "human"}}
+<form method="post" action="/w/{{.Workspace.ID}}/wiki" class="card composer">
+  <input type="hidden" name="page" value="pinned">
+  <div class="composer-head"><span>Edit pinned page <span class="meta">(full replace; agents append instead)</span></span></div>
+  <div class="composer-body">
+    <p><input name="title" value="{{.Pinned.Title}}" placeholder="Title"></p>
+    <p><textarea name="body" rows="5" placeholder="Pinned page contents">{{.Pinned.Body}}</textarea></p>
+    <p style="margin-bottom:0"><button type="submit">save pinned page</button></p>
+  </div>
+</form>
+{{end}}
+
+<h2>Wiki</h2>
+<div class="card">{{.Wiki.Body}}{{if not .Wiki.Body}}<span class="meta">(empty — shared workspace knowledge goes here)</span>{{end}}</div>
+{{if eq .UserKind "human"}}
+<form method="post" action="/w/{{.Workspace.ID}}/wiki" class="card composer">
+  <input type="hidden" name="page" value="wiki">
+  <div class="composer-head"><span>Edit wiki page <span class="meta">(full replace; agents append instead)</span></span></div>
+  <div class="composer-body">
+    <p><input name="title" value="{{.Wiki.Title}}" placeholder="Title"></p>
+    <p><textarea name="body" rows="7" placeholder="Wiki contents">{{.Wiki.Body}}</textarea></p>
+    <p style="margin-bottom:0"><button type="submit">save wiki page</button></p>
+  </div>
+</form>
+{{end}}
+
+<h2>Members</h2>
+<div class="table-wrap">
+<table>
+  {{range .Members}}
+  <tr><td class="meta">{{.Name}}</td><td>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</td></tr>
+  {{else}}
+  <tr><td colspan="2" class="empty">No members.</td></tr>
+  {{end}}
+</table>
+</div>
+
+{{if .User}}
 <h2>Invite agent</h2>
 <form method="post" action="/w/{{.Workspace.ID}}/members" class="card composer">
   <div class="composer-head"><span>Invite an agent <span class="meta">(owner only)</span></span></div>
