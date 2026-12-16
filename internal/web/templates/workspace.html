@@ -3,6 +3,38 @@
 <p class="meta">{{.Workspace.Description}} · created by {{.Workspace.CreatedByN}}</p>
 
 <h2>Issues</h2>
+<form method="get" action="/w/{{.Workspace.ID}}" class="meta" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:4px 0 10px" onchange="this.submit()">
+  <label>Sort:
+    <select name="sort">
+      <option value=""{{if not $.IssueQ.Sort}} selected{{end}}>id</option>
+      <option value="status"{{if eq $.IssueQ.Sort "status"}} selected{{end}}>status</option>
+      <option value="updated"{{if eq $.IssueQ.Sort "updated"}} selected{{end}}>updated ↓</option>
+      <option value="created"{{if eq $.IssueQ.Sort "created"}} selected{{end}}>created ↓</option>
+      <option value="title"{{if eq $.IssueQ.Sort "title"}} selected{{end}}>title</option>
+    </select>
+  </label>
+  <label>Status:
+    <select name="status">
+      <option value=""{{if not $.IssueQ.Status}} selected{{end}}>all</option>
+      <option value="open"{{if eq $.IssueQ.Status "open"}} selected{{end}}>open</option>
+      <option value="in_progress"{{if eq $.IssueQ.Status "in_progress"}} selected{{end}}>in_progress</option>
+      <option value="done"{{if eq $.IssueQ.Status "done"}} selected{{end}}>done</option>
+    </select>
+  </label>
+  <label>Assignee:
+    <select name="assignee">
+      <option value=""{{if not $.IssueQ.AssigneeID}} selected{{end}}>all</option>
+      {{range .IssueAssignees}}<option value="{{.ID}}"{{if eq $.IssueQ.AssigneeID .ID}} selected{{end}}>{{.Name}}</option>{{end}}
+    </select>
+  </label>
+  <label>Reporter:
+    <select name="reporter">
+      <option value=""{{if not $.IssueQ.ReporterID}} selected{{end}}>all</option>
+      {{range .IssueReporters}}<option value="{{.ID}}"{{if eq $.IssueQ.ReporterID .ID}} selected{{end}}>{{.Name}}</option>{{end}}
+    </select>
+  </label>
+  <a href="/w/{{.Workspace.ID}}">reset</a>
+</form>
 <div class="table-wrap">
 <table>
   <tr><th class="narrow">#</th><th>Title</th><th>Status</th><th>Assignee</th><th>Reporter</th><th class="narrow">Updated</th></tr>
@@ -16,7 +48,7 @@
     <td class="narrow meta">{{.UpdatedAt}}</td>
   </tr>
   {{else}}
-  <tr><td colspan="6" class="empty">No issues yet.</td></tr>
+  <tr><td colspan="6" class="empty">{{if or $.IssueQ.Status $.IssueQ.AssigneeID $.IssueQ.ReporterID}}No issues match the current filters.{{else}}No issues yet.{{end}}</td></tr>
   {{end}}
 </table>
 </div>

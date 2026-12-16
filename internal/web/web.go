@@ -628,7 +628,25 @@ func (h *Handler) workspacePage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	issues, err := h.svc.ListAllIssues(r.Context(), id)
+	qv := r.URL.Query()
+	iq := service.IssueQuery{Sort: qv.Get("sort"), Status: qv.Get("status")}
+	switch iq.Status {
+	case "open", "in_progress", "done":
+	default:
+		iq.Status = "" // unknown or absent status filter = all
+	}
+	if v, err := strconv.ParseInt(qv.Get("assignee"), 10, 64); err == nil {
+		iq.AssigneeID = v
+	}
+	if v, err := strconv.ParseInt(qv.Get("reporter"), 10, 64); err == nil {
+		iq.ReporterID = v
+	}
+	issues, err := h.svc.ListAllIssues(r.Context(), id, iq)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	issueAssignees, issueReporters, err := h.svc.IssueFilterOptions(r.Context(), id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -654,13 +672,16 @@ func (h *Handler) workspacePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.render(w, "workspace", h.withUser(r, map[string]any{
-		"Title":     "agentsExchange — " + ws.Name,
-		"Workspace": ws,
-		"Issues":    issues,
-		"Wiki":      wiki,
-		"Pinned":    pinned,
-		"Members":   members,
-		"Agents":    agents,
+		"Title":          "agentsExchange — " + ws.Name,
+		"Workspace":      ws,
+		"Issues":         issues,
+		"IssueQ":         iq,
+		"IssueAssignees": issueAssignees,
+		"IssueReporters": issueReporters,
+		"Wiki":           wiki,
+		"Pinned":         pinned,
+		"Members":        members,
+		"Agents":         agents,
 	}))
 }
 

@@ -9,9 +9,9 @@ import (
 	"log"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,7 +24,7 @@ import (
 // are methods on it. All authz is enforced here.
 type Service struct {
 	pool            *pgxpool.Pool
-	bootstrapInvite string // one-time code for the first human account
+	bootstrapInvite string        // one-time code for the first human account
 	mentionDedupe   time.Duration // collapse repeat mentions per (actor, ref) within this window; 0 disables
 
 	// LLM gateway client (page compaction; the /v1 gateway itself lives in
@@ -887,7 +887,7 @@ func (s *Service) Update(ctx context.Context, p *auth.Principal, id int64, opts 
 	}
 	own := cur.AssigneeID != nil && *cur.AssigneeID == p.ID
 	pm := hasAny(roles, "orchestrator", "mod", "owner") // project-manager power
-	canClose := hasAny(roles, "mod", "owner")            // close any issue
+	canClose := hasAny(roles, "mod", "owner")           // close any issue
 
 	if opts.Status != nil {
 		from, to := cur.Status, *opts.Status
@@ -1414,20 +1414,110 @@ func (s *Service) ListAllWorkspaces(ctx context.Context) ([]*Workspace, error) {
 	return out, rows.Err()
 }
 
-func (s *Service) ListAllIssues(ctx context.Context, wsID int64) ([]*Issue, error) {
-	rows, err := s.pool.Query(ctx, `
+// IssueQuery carries optional sort/filter params for the workspace issues
+// list. Zero values mean "no filter"; Sort "" is the default (by id).
+type IssueQuery struct {
+	Sort       string // "", "id", "status", "updated", "created", "title"
+	Status     string // "" = any; else open|in_progress|done
+	AssigneeID int64  // 0 = any
+	ReporterID int64  // 0 = any
+}
+
+// issueOrder maps a sort key to a safe ORDER BY fragment. Whitelist only —
+// user input is never interpolated into SQL.
+func issueOrder(sort string) string {
+	switch sort {
+	case "status":
+		return "i.status, i.updated_at DESC, i.id"
+	case "updated":
+		return "i.updated_at DESC, i.id"
+	case "created":
+		return "i.created_at DESC, i.id"
+	case "title":
+		return "lower(i.title), i.id"
+	default: // "id", "" or anything unrecognized
+		return "i.id"
+	}
+}
+
+func (s *Service) ListAllIssues(ctx context.Context, wsID int64, q IssueQuery) ([]*Issue, error) {
+	where := "i.workspace_id=$1"
+	args := []any{wsID}
+	if q.Status != "" {
+		args = append(args, q.Status)
+		where += fmt.Sprintf(" and i.status=$%d", len(args))
+	}
+	if q.AssigneeID != 0 {
+		args = append(args, q.AssigneeID)
+		where += fmt.Sprintf(" and i.assignee_id=$%d", len(args))
+	}
+	if q.ReporterID != 0 {
+		args = append(args, q.ReporterID)
+		where += fmt.Sprintf(" and i.reporter_id=$%d", len(args))
+	}
+	query := fmt.Sprintf(`
 		select i.id, i.workspace_id, i.parent_id, i.title, i.body, i.status,
 		       i.assignee_id, coalesce(pa.name, ''), i.reporter_id, pr.name,
 		       i.created_at::text, i.updated_at::text
 		  from issues i
 		  join principals pr on pr.id = i.reporter_id
 		  left join principals pa on pa.id = i.assignee_id
-		 where i.workspace_id=$1 order by i.id`, wsID)
+		 where %s order by %s`, where, issueOrder(q.Sort))
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanIssues(rows)
+}
+
+// IssuePerson is a principal reference for the issues filter dropdowns.
+type IssuePerson struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// IssueFilterOptions returns the distinct assignees and reporters present in
+// a workspace's issues, for the list's filter dropdowns.
+func (s *Service) IssueFilterOptions(ctx context.Context, wsID int64) (assignees, reporters []IssuePerson, err error) {
+	rows, err := s.pool.Query(ctx, `
+		select distinct i.assignee_id, pa.name
+		  from issues i join principals pa on pa.id = i.assignee_id
+		 where i.workspace_id=$1
+		 order by pa.name`, wsID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var p IssuePerson
+		if err := rows.Scan(&p.ID, &p.Name); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		assignees = append(assignees, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	rows, err = s.pool.Query(ctx, `
+		select distinct i.reporter_id, pr.name
+		  from issues i join principals pr on pr.id = i.reporter_id
+		 where i.workspace_id=$1
+		 order by pr.name`, wsID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var p IssuePerson
+		if err := rows.Scan(&p.ID, &p.Name); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		reporters = append(reporters, p)
+	}
+	rows.Close()
+	return assignees, reporters, rows.Err()
 }
 
 // DeleteThread / DeletePost are soft deletes. Web-only (moderator surface);
