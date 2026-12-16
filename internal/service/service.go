@@ -1127,6 +1127,13 @@ func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in Worker
 	// Issue comment: the web-visible artifact. Comment authz mirrors Comment()
 	// (members and humans); when the worker is no longer a member the comment
 	// is skipped but the reporter is still notified (fail-open, see above).
+	//
+	// Inserted directly, NOT via Comment(): mention scanning deliberately does
+	// not run here. The worker's final message often @mentions the reporter
+	// ("@elvinw please review"); scanning would fire a mention notification on
+	// top of the worker_report notification below — exactly one notification
+	// per stop is the contract. If this insert is ever routed through
+	// Comment() (which scans mentions), the reporter gets double-notified.
 	var commentID int64
 	if issue != nil && (p.Kind == "human" || s.isMember(ctx, issue.WorkspaceID, p.ID)) {
 		body := fmt.Sprintf("**workermode stop report** (%s)\n\n", in.Kind)
