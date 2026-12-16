@@ -297,7 +297,7 @@ func validWikiPage(page string) bool { return page == "wiki" || page == "pinned"
 
 type Notification struct {
 	ID        int64  `json:"id"`
-	Type      string `json:"type"` // mention | assigned | closed | reopened
+	Type      string `json:"type"` // mention | assigned | closed | reopened | comment | worker_report | emergency
 	ActorN    string `json:"actor,omitempty"`
 	RefType   string `json:"ref_type"` // thread | post | issue | wiki
 	RefID     int64  `json:"ref_id"`
@@ -328,12 +328,16 @@ func (s *Service) notify(ctx context.Context, principalID int64, ntype string, a
 
 // scanMentions fires mention notifications for every @name in text that
 // matches an existing principal (case-insensitive), excluding the actor.
-func (s *Service) scanMentions(ctx context.Context, actor *auth.Principal, text, refType string, refID int64) {
+// It returns the IDs of the mentioned principals (whether or not a specific
+// notification fired), so callers can avoid double-notifying them — e.g. a
+// workspace-wide handoff ping skips everyone already @mentioned.
+func (s *Service) scanMentions(ctx context.Context, actor *auth.Principal, text, refType string, refID int64) []int64 {
 	matches := mentionRe.FindAllStringSubmatch(text, -1)
 	if len(matches) == 0 {
-		return
+		return nil
 	}
 	seen := map[string]bool{}
+	var mentioned []int64
 	for _, m := range matches {
 		name := m[1]
 		key := strings.ToLower(name)
@@ -345,10 +349,57 @@ func (s *Service) scanMentions(ctx context.Context, actor *auth.Principal, text,
 		if err := s.pool.QueryRow(ctx, `select id from principals where lower(name) = lower($1) limit 1`, name).Scan(&id); err != nil {
 			continue // no such principal — plain text, not a mention
 		}
+		if actor != nil && id == actor.ID {
+			continue
+		}
+		mentioned = append(mentioned, id)
 		if s.mentionSuppressed(ctx, id, actor, refType, refID) {
 			continue // burst collapse: same actor already pinged you about this ref
 		}
 		s.notify(ctx, id, "mention", actor, refType, refID, mentionExcerpt(text, name))
+	}
+	return mentioned
+}
+
+// memberIDs returns the agent IDs of every member of a workspace.
+func (s *Service) memberIDs(ctx context.Context, wsID int64) ([]int64, error) {
+	rows, err := s.pool.Query(ctx, `select agent_id from members where workspace_id=$1`, wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// notifyWorkspace pings every member of a workspace except the actor and the
+// skip set (e.g. principals already notified via @mention), so one handoff
+// comment can reach the whole team without double-notifying.
+func (s *Service) notifyWorkspace(ctx context.Context, wsID int64, actor *auth.Principal, refType string, refID int64, excerpt string, skip []int64) {
+	skipSet := make(map[int64]bool, len(skip)+1)
+	for _, id := range skip {
+		skipSet[id] = true
+	}
+	if actor != nil {
+		skipSet[actor.ID] = true
+	}
+	members, err := s.memberIDs(ctx, wsID)
+	if err != nil {
+		log.Printf("agentsExchange: notifyWorkspace: %v", err)
+		return
+	}
+	for _, mid := range members {
+		if skipSet[mid] {
+			continue
+		}
+		s.notify(ctx, mid, "comment", actor, refType, refID, excerpt)
 	}
 }
 
@@ -964,7 +1015,7 @@ func (s *Service) Update(ctx context.Context, p *auth.Principal, id int64, opts 
 
 // Comment: worker/orchestrator/owner may comment on any issue in their
 // workspace; reviewer may comment only on issues assigned to them.
-func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body string) (*Comment, error) {
+func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body string, notifyAll bool) (*Comment, error) {
 	if _, err := auth.Require(ctx); err != nil || p == nil {
 		return nil, err
 	}
@@ -999,7 +1050,11 @@ func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body
 		log.Printf("agentsExchange: comment: bump updated_at: %v", err)
 	}
 	s.logActivity(ctx, id, p.ID, "comment", "")
-	s.scanMentions(ctx, p, c.Body, "issue", id)
+	mentioned := s.scanMentions(ctx, p, c.Body, "issue", id)
+	if notifyAll {
+		s.notifyWorkspace(ctx, i.WorkspaceID, p, "issue", id,
+			fmt.Sprintf("%s commented on #%d: %s", p.Name, id, truncateRunes(strings.TrimSpace(c.Body), 120)), mentioned)
+	}
 	return s.GetComment(ctx, c.ID)
 }
 

@@ -467,16 +467,17 @@ func NewHandler(d Deps) http.Handler {
 	})
 
 	add(srv, mcp.NewTool("issue_comment",
-		mcp.WithDescription("Comment on an issue. Worker/orchestrator/owner: any issue in their workspace. Reviewer: only issues assigned to them."),
+		mcp.WithDescription("Comment on an issue. Worker/orchestrator/owner: any issue in their workspace. Reviewer: only issues assigned to them. Set notify=true to also ping every workspace member — the handoff signal for passing work over without @mentioning anyone specific; @mentioned principals are not double-notified."),
 		mcp.WithNumber("issue_id", mcp.Required()),
 		mcp.WithString("body", mcp.Required()),
+		mcp.WithBoolean("notify", mcp.DefaultBool(false), mcp.Description("Also notify every workspace member (except you and anyone @mentioned in the body).")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		p, err := auth.Require(ctx)
 		if err != nil {
 			return mcp.NewToolResultError("login required"), nil
 		}
 		args := req.GetArguments()
-		c, err := d.Svc.Comment(ctx, p, id64(args, "issue_id"), str(args, "body"))
+		c, err := d.Svc.Comment(ctx, p, id64(args, "issue_id"), str(args, "body"), booleanArg(args, "notify"))
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -710,6 +711,11 @@ func optID(args map[string]any, k string) (int64, bool) {
 		return 0, false
 	}
 	return int64(v), true
+}
+
+func booleanArg(args map[string]any, k string) bool {
+	v, _ := args[k].(bool)
+	return v
 }
 
 func strSlice(args map[string]any, k string) []string {
