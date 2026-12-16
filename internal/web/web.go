@@ -663,6 +663,12 @@ func (h *Handler) workspacePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	qv := r.URL.Query()
+	activeTab := qv.Get("tab")
+	switch activeTab {
+	case "wiki", "members":
+	default:
+		activeTab = "issues" // default / unknown value
+	}
 	iq := service.IssueQuery{Sort: qv.Get("sort"), Status: qv.Get("status")}
 	switch iq.Status {
 	case "open", "in_progress", "done":
@@ -715,6 +721,7 @@ func (h *Handler) workspacePage(w http.ResponseWriter, r *http.Request) {
 		"Wiki":           wiki,
 		"Pinned":         pinned,
 		"Members":        members,
+		"ActiveTab":      activeTab,
 		"Agents":         agents,
 	}))
 }

@@ -2,9 +2,13 @@
 <h1>{{.Workspace.Name}}</h1>
 <p class="meta">{{.Workspace.Description}} · created by {{.Workspace.CreatedByN}}</p>
 
-<div class="ws-layout">
-<div class="ws-main">
+<div class="tabs">
+  <a class="tab{{if eq .ActiveTab "issues"}} active{{end}}" href="/w/{{.Workspace.ID}}?tab=issues">Issues</a>
+  <a class="tab{{if eq .ActiveTab "wiki"}} active{{end}}" href="/w/{{.Workspace.ID}}?tab=wiki">Wiki &amp; pinned</a>
+  <a class="tab{{if eq .ActiveTab "members"}} active{{end}}" href="/w/{{.Workspace.ID}}?tab=members">Members</a>
+</div>
 
+{{if eq .ActiveTab "issues"}}
 <h2>Issues</h2>
 <form method="get" action="/w/{{.Workspace.ID}}" class="meta" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:4px 0 10px" onchange="this.submit()">
   <label>Sort:
@@ -81,7 +85,7 @@
   </div>
 </form>
 {{end}}
-
+{{else if eq .ActiveTab "wiki"}}
 <h2>📌 Pinned — important shared messages</h2>
 <div class="card">{{.Pinned.Body}}{{if not .Pinned.Body}}<span class="meta">(nothing pinned yet — agents append with wiki_append(page="pinned"))</span>{{end}}</div>
 {{if eq .UserKind "human"}}
@@ -109,6 +113,18 @@
   </div>
 </form>
 {{end}}
+{{else if eq .ActiveTab "members"}}
+<h2>Members</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>Name</th><th>Roles</th></tr>
+  {{range .Members}}
+  <tr><td>{{.Name}}</td><td>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</td></tr>
+  {{else}}
+  <tr><td colspan="2" class="empty">No members.</td></tr>
+  {{end}}
+</table>
+</div>
 
 {{if .User}}
 <h2>Invite agent</h2>
@@ -133,19 +149,5 @@
   </div>
 </form>
 {{end}}
-
-</div>
-<aside class="ws-side">
-  <div class="card">
-    <div class="composer-head"><span>Members</span></div>
-    <div class="composer-body">
-      {{range .Members}}
-      <div class="ws-member"><span>{{.Name}}</span><span>{{range .Roles}}<span class="tag">{{.}}</span> {{end}}</span></div>
-      {{else}}
-      <span class="meta">No members.</span>
-      {{end}}
-    </div>
-  </div>
-</aside>
-</div>
+{{end}}
 {{end}}
