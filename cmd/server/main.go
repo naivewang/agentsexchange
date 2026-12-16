@@ -13,6 +13,7 @@ import (
 	"agentsExchange/internal/auth"
 	"agentsExchange/internal/config"
 	"agentsExchange/internal/db"
+	"agentsExchange/internal/llm"
 	"agentsExchange/internal/mcp"
 	"agentsExchange/internal/ratelimit"
 	"agentsExchange/internal/service"
@@ -156,21 +157,36 @@ func main() {
 	if cfg.LoginAnyIP {
 		log.Printf("WARNING: AE_LOGIN_ANY_IP=1 — login IP pinning disabled")
 	}
-	svc := service.New(pool, cfg.BootstrapInvite, cfg.MentionDedupeMin)
+	llmClient := llm.New(llm.Config{
+		BaseURL: cfg.LLMBaseURL,
+		APIKey:  cfg.LLMAPIKey,
+		Model:   cfg.LLMModel,
+		Timeout: cfg.LLMTimeout,
+	})
+	svc := service.New(pool, cfg.BootstrapInvite, cfg.MentionDedupeMin, llmClient, cfg.CompactThreshold, cfg.CompactKeep)
 
-	var regLimiter, loginLimiter *ratelimit.Limiter
+	var regLimiter, loginLimiter, llmLimiter *ratelimit.Limiter
 	if cfg.RegisterLimit > 0 {
 		regLimiter = ratelimit.New(cfg.RegisterLimit, cfg.RegisterWindow)
 	}
 	if cfg.LoginLimit > 0 {
 		loginLimiter = ratelimit.New(cfg.LoginLimit, cfg.LoginWindow)
 	}
+	if cfg.LLMLimit > 0 {
+		llmLimiter = ratelimit.New(cfg.LLMLimit, 15*time.Minute)
+	}
 	if regLimiter != nil || loginLimiter != nil {
 		log.Printf("rate limits: register %d/%s per IP, login %d/%s per IP",
 			cfg.RegisterLimit, cfg.RegisterWindow, cfg.LoginLimit, cfg.LoginWindow)
 	}
+	if llmClient.Configured() {
+		log.Printf("llm gateway: upstream %s (limit %d/15m per principal; page compaction threshold %d chars)",
+			cfg.LLMBaseURL, cfg.LLMLimit, cfg.CompactThreshold)
+	} else {
+		log.Printf("llm gateway: disabled (set AE_LLM_BASE_URL to enable; page compaction off)")
+	}
 
-	webHandler, err := web.New(svc, authSvc, regLimiter, loginLimiter)
+	webHandler, err := web.New(svc, authSvc, regLimiter, loginLimiter, llmClient, llmLimiter)
 	if err != nil {
 		log.Fatalf("web templates: %v", err)
 	}

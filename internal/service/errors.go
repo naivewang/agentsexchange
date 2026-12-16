@@ -13,4 +13,8 @@ var (
 	ErrInvalidWorkerKind = errors.New("invalid worker report kind")
 	ErrReporterRequired  = errors.New("reporter required")
 	ErrMessageRequired   = errors.New("message required")
+	ErrLLMNotConfigured  = errors.New("llm not configured (set AE_LLM_BASE_URL)")
+	ErrPageTooSmall      = errors.New("page too small to compact")
+	ErrCompactTooLarge   = errors.New("page too large for one-shot compaction")
+	ErrCompactionRaced   = errors.New("page changed during compaction; retry")
 )

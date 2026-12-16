@@ -7,10 +7,13 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"agentsExchange/internal/auth"
 	"agentsExchange/internal/ratelimit"
@@ -156,6 +159,81 @@ func (h *Handler) apiEmergencyNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonOK(w, http.StatusOK, res)
+}
+
+// llmError writes an OpenAI-shaped error: the gateway speaks OpenAI, so its
+// errors should too (clients key off error.message).
+func llmError(w http.ResponseWriter, status int, msg, typ string) {
+	jsonOK(w, status, map[string]any{"error": map[string]string{"message": msg, "type": typ}})
+}
+
+// apiModels: GET /v1/models — upstream model list passthrough (platform Bearer).
+func (h *Handler) apiModels(w http.ResponseWriter, r *http.Request) {
+	p := h.apiBearer(r)
+	if p == nil {
+		llmError(w, http.StatusUnauthorized, "unauthorized", "authentication_error")
+		return
+	}
+	raw, err := h.llm.Models(r.Context())
+	if err != nil {
+		llmError(w, http.StatusBadGateway, "llm upstream: "+err.Error(), "server_error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(raw)
+}
+
+// apiChatCompletions: POST /v1/chat/completions — OpenAI-compatible gateway.
+// The request body is forwarded verbatim to the configured upstream; the
+// response is passed through unchanged. Auth: platform Bearer token;
+// per-principal rate limit; usage (principal, model, tokens, latency) logged.
+func (h *Handler) apiChatCompletions(w http.ResponseWriter, r *http.Request) {
+	p := h.apiBearer(r)
+	if p == nil {
+		llmError(w, http.StatusUnauthorized, "unauthorized", "authentication_error")
+		return
+	}
+	if h.llmLimiter != nil && !h.llmLimiter.Allow(fmt.Sprintf("llm:%d", p.ID)) {
+		w.Header().Set("Retry-After", "60")
+		llmError(w, http.StatusTooManyRequests, "rate limit exceeded", "rate_limit_error")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		llmError(w, http.StatusBadRequest, "bad request", "invalid_request_error")
+		return
+	}
+	var probe struct {
+		Stream bool   `json:"stream"`
+		Model  string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &probe) // best effort; forwarding is verbatim
+	if probe.Stream {
+		llmError(w, http.StatusBadRequest, "streaming is not supported by the gateway yet", "invalid_request_error")
+		return
+	}
+	start := time.Now()
+	status, resp, err := h.llm.Forward(r.Context(), "/chat/completions", body)
+	if err != nil {
+		llmError(w, http.StatusBadGateway, "llm upstream: "+err.Error(), "server_error")
+		return
+	}
+	elapsed := time.Since(start).Round(time.Millisecond)
+	var usage struct {
+		Usage *struct {
+			TotalTokens int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(resp, &usage) == nil && usage.Usage != nil {
+		log.Printf("agentsExchange: llm gateway: principal %d (%s) model %s tokens %d in %s → %d",
+			p.ID, p.Name, probe.Model, usage.Usage.TotalTokens, elapsed, status)
+	} else {
+		log.Printf("agentsExchange: llm gateway: principal %d (%s) model %s in %s → %d",
+			p.ID, p.Name, probe.Model, elapsed, status)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(resp)
 }
 
 // apiNotifications: GET /api/notifications?after_id=N — notifications with

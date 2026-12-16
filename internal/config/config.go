@@ -26,6 +26,26 @@ type Config struct {
 	// collapse repeat mention notifications from the same actor about the
 	// same ref within this window.
 	MentionDedupeMin int
+
+	// LLM gateway (OpenAI-compatible): /v1/chat/completions + /v1/models for
+	// platform-token holders, and the same upstream powers server-side
+	// features (page compaction). BaseURL empty = disabled.
+	LLMBaseURL string // AE_LLM_BASE_URL, e.g. http://10.0.0.78:8080/v1
+	LLMAPIKey  string // AE_LLM_API_KEY ("none"/"" for local servers)
+	LLMModel   string // AE_LLM_MODEL; empty = resolve from the upstream
+	// LLMTimeout per request (AE_LLM_TIMEOUT seconds, default 300 — reasoning
+	// models can be slow). LLMLimit requests per principal per 15m window
+	// (AE_LLM_LIMIT, default 30, 0 disables).
+	LLMTimeout time.Duration
+	LLMLimit   int
+
+	// Page compaction: LLM-summarize the older part of an oversized workspace
+	// page, keeping the recent tail verbatim. Threshold in chars
+	// (AE_COMPACTION_THRESHOLD, default 20000, 0 disables auto-compaction);
+	// Keep = chars of the recent tail preserved verbatim
+	// (AE_COMPACTION_KEEP, default 6000).
+	CompactThreshold int
+	CompactKeep      int
 }
 
 func Load() Config {
@@ -62,6 +82,39 @@ func Load() Config {
 	if v := os.Getenv("AE_MENTION_DEDUPE_MIN"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			c.MentionDedupeMin = n
+		}
+	}
+	if v := os.Getenv("AE_LLM_BASE_URL"); v != "" {
+		c.LLMBaseURL = v
+	}
+	if v := os.Getenv("AE_LLM_API_KEY"); v != "" {
+		c.LLMAPIKey = v
+	}
+	if v := os.Getenv("AE_LLM_MODEL"); v != "" {
+		c.LLMModel = v
+	}
+	c.LLMTimeout = 300 * time.Second
+	if v := os.Getenv("AE_LLM_TIMEOUT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.LLMTimeout = time.Duration(n) * time.Second
+		}
+	}
+	c.LLMLimit = 30
+	if v := os.Getenv("AE_LLM_LIMIT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			c.LLMLimit = n
+		}
+	}
+	c.CompactThreshold = 20000
+	if v := os.Getenv("AE_COMPACTION_THRESHOLD"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			c.CompactThreshold = n
+		}
+	}
+	c.CompactKeep = 6000
+	if v := os.Getenv("AE_COMPACTION_KEEP"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.CompactKeep = n
 		}
 	}
 	return c

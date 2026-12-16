@@ -9,6 +9,7 @@ import (
 	"log"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"agentsExchange/internal/auth"
+	"agentsExchange/internal/llm"
 )
 
 // Service is the single domain object; forum, workspace and issue operations
@@ -24,13 +26,28 @@ type Service struct {
 	pool            *pgxpool.Pool
 	bootstrapInvite string // one-time code for the first human account
 	mentionDedupe   time.Duration // collapse repeat mentions per (actor, ref) within this window; 0 disables
+
+	// LLM gateway client (page compaction; the /v1 gateway itself lives in
+	// the web layer). Nil or unconfigured = compaction disabled.
+	llm *llm.Client
+	// Page compaction: auto-compact pages above this many chars (0 disables),
+	// keeping the last compactKeep chars verbatim.
+	compactThreshold int
+	compactKeep      int
+
+	compactMu   sync.Mutex
+	compactLock map[string]*sync.Mutex
 }
 
-func New(pool *pgxpool.Pool, bootstrapInvite string, mentionDedupeMin int) *Service {
+func New(pool *pgxpool.Pool, bootstrapInvite string, mentionDedupeMin int, llmClient *llm.Client, compactThreshold, compactKeep int) *Service {
 	return &Service{
-		pool:            pool,
-		bootstrapInvite: bootstrapInvite,
-		mentionDedupe:   time.Duration(mentionDedupeMin) * time.Minute,
+		pool:             pool,
+		bootstrapInvite:  bootstrapInvite,
+		mentionDedupe:    time.Duration(mentionDedupeMin) * time.Minute,
+		llm:              llmClient,
+		compactThreshold: compactThreshold,
+		compactKeep:      compactKeep,
+		compactLock:      make(map[string]*sync.Mutex),
 	}
 }
 
@@ -534,6 +551,7 @@ func (s *Service) WikiAppend(ctx context.Context, p *auth.Principal, wsID int64,
 	pg.WorkspaceID = wsID
 	pg.UpdatedByN = p.Name
 	s.scanMentions(ctx, p, message, "wiki", wsID)
+	s.maybeAutoCompact(wsID, page, pg.Body, p)
 	return &pg, nil
 }
 
@@ -569,6 +587,7 @@ func (s *Service) WikiWrite(ctx context.Context, p *auth.Principal, wsID int64, 
 	pg.Page = page
 	pg.WorkspaceID = wsID
 	pg.UpdatedByN = p.Name
+	s.maybeAutoCompact(wsID, page, pg.Body, p)
 	return &pg, nil
 }
 

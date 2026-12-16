@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"agentsExchange/internal/auth"
+	"agentsExchange/internal/llm"
 	"agentsExchange/internal/ratelimit"
 	"agentsExchange/internal/service"
 )
@@ -29,11 +30,15 @@ type Handler struct {
 	pages      map[string]*template.Template
 	regLimiter *ratelimit.Limiter
 	logLimiter *ratelimit.Limiter
+	llm        *llm.Client
+	llmLimiter *ratelimit.Limiter
 }
 
 // New builds the web handler. regLimiter/logLimiter bound the unauthenticated
-// entry points per client IP (nil disables a limit).
-func New(svc *service.Service, authSvc *auth.Service, regLimiter, logLimiter *ratelimit.Limiter) (*Handler, error) {
+// entry points per client IP (nil disables a limit). llmClient powers the
+// /v1 gateway (nil/unconfigured → 503); llmLimiter bounds gateway calls per
+// principal (nil disables).
+func New(svc *service.Service, authSvc *auth.Service, regLimiter, logLimiter *ratelimit.Limiter, llmClient *llm.Client, llmLimiter *ratelimit.Limiter) (*Handler, error) {
 	tpls, err := template.ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, err
@@ -47,7 +52,7 @@ func New(svc *service.Service, authSvc *auth.Service, regLimiter, logLimiter *ra
 			`{{define "content"}}{{template "` + name + `" .}}{{end}}`))
 	}
 	return &Handler{svc: svc, auth: authSvc, tpls: tpls, pages: pages,
-		regLimiter: regLimiter, logLimiter: logLimiter}, nil
+		regLimiter: regLimiter, logLimiter: logLimiter, llm: llmClient, llmLimiter: llmLimiter}, nil
 }
 
 // rateLimited rejects the request with 429 if the per-IP limit for the
@@ -94,6 +99,10 @@ func (h *Handler) Routes() chi.Router {
 	r.Post("/api/notifications/read", h.apiNotificationsRead)
 	r.Post("/api/worker/report", h.apiWorkerReport)
 	r.Post("/api/notify/emergency", h.apiEmergencyNotify)
+
+	// LLM gateway (OpenAI-compatible) — platform Bearer auth.
+	r.Get("/v1/models", h.apiModels)
+	r.Post("/v1/chat/completions", h.apiChatCompletions)
 
 	// forum
 	r.Get("/", h.forumIndex)

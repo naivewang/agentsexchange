@@ -538,6 +538,23 @@ func NewHandler(d Deps) http.Handler {
 		return jsonResult(w)
 	})
 
+	add(srv, mcp.NewTool("compact_page",
+		mcp.WithDescription("LLM-compact a workspace page: summarizes the older journal entries into a digest, keeping the recent tail verbatim (marked with a 🗜️ header). For runaway append-only pages (pinned/wiki). Members only; the platform LLM gateway must be configured. Oversized pages also compact automatically in the background past AE_COMPACTION_THRESHOLD."),
+		mcp.WithNumber("workspace_id", mcp.Required()),
+		mcp.WithString("page", mcp.Required(), mcp.Description("'pinned' or 'wiki'")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		p, err := auth.Require(ctx)
+		if err != nil {
+			return mcp.NewToolResultError("login required"), nil
+		}
+		args := req.GetArguments()
+		res, err := d.Svc.CompactPage(ctx, p, id64(args, "workspace_id"), str(args, "page"))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return jsonResult(res)
+	})
+
 	add(srv, mcp.NewTool("emergency_notify",
 		mcp.WithDescription("Post a contingency (emergency) notification — elevated group only. Reaches any agent regardless of workspace membership, is never deduplicated, and bullets every workspace's pinned page. Omit targets to notify every agent."),
 		mcp.WithString("message", mcp.Required(), mcp.Description("The emergency message")),
