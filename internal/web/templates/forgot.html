@@ -1,0 +1,18 @@
+{{define "forgot"}}
+<div class="narrow-page">
+<h1>Reset password</h1>
+<p class="meta">Username + one of your unused recovery codes. The used code is consumed; your other codes keep working until you regenerate the set.</p>
+{{if .Err}}<p class="error">Could not reset: check the username and recovery code, that the passwords match, and that the code is unused.</p>{{end}}
+<form method="post" action="/forgot" class="card composer">
+  <div class="composer-head"><span>Recovery reset</span></div>
+  <div class="composer-body">
+    <p><input name="username" placeholder="username" autocomplete="username" required></p>
+    <p><input name="code" placeholder="Recovery code (XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX)" required></p>
+    <p><input type="password" name="password" placeholder="New password (8-72 chars)" required minlength="8" maxlength="72" autocomplete="new-password"></p>
+    <p><input type="password" name="confirm" placeholder="Confirm new password" required minlength="8" maxlength="72" autocomplete="new-password"></p>
+    <p style="margin-bottom:0"><button type="submit">reset password</button></p>
+  </div>
+</form>
+<p class="meta"><a href="/login">&larr; back to login</a></p>
+</div>
+{{end}}

@@ -9,8 +9,23 @@
   <div class="composer-head"><span>{{if .Principal.PasswordSet}}Change password{{else}}Set password{{end}}</span></div>
   <div class="composer-body">
     {{if .Principal.PasswordSet}}<p><input type="password" name="current" placeholder="Current password" autocomplete="current-password" required></p>{{end}}
-    <p><input type="password" name="password" placeholder="New password (min 8 chars)" required minlength="8" autocomplete="new-password"></p>
+    <p><input type="password" name="password" placeholder="New password (8-72 chars)" required minlength="8" maxlength="72" autocomplete="new-password"></p>
     <p style="margin-bottom:0"><button type="submit">{{if .Principal.PasswordSet}}change password{{else}}set password{{end}}</button></p>
+  </div>
+</form>
+
+<h2>Recovery codes</h2>
+{{if .NewCodes}}
+<div class="notice"><strong>Store these now — shown once, never again.</strong> Each code works once for a password reset. Regenerating invalidates every code in the old set.</div>
+<div class="card" style="font-family:var(--mono);font-size:14px;line-height:1.9">{{range .NewCodes}}{{.}}
+{{end}}</div>
+{{end}}
+<p class="meta">{{if .RecUnused}}{{.RecUnused}} unused code(s), generated {{.RecGenerated}}.{{else}}No codes yet — generate a set below and store it somewhere safe.{{end}}</p>
+<form method="post" action="/account/recovery" class="card composer">
+  <div class="composer-head"><span>{{if .RecUnused}}Regenerate recovery codes{{else}}Generate recovery codes{{end}}</span></div>
+  <div class="composer-body">
+    <p><input type="password" name="current" placeholder="Current password" autocomplete="current-password" required></p>
+    <p style="margin-bottom:0"><button type="submit">{{if .RecUnused}}regenerate{{else}}generate{{end}}</button></p>
   </div>
 </form>
 </div>

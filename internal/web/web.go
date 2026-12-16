@@ -44,7 +44,7 @@ func New(svc *service.Service, authSvc *auth.Service, regLimiter, logLimiter *ra
 		return nil, err
 	}
 	pages := map[string]*template.Template{}
-	for _, name := range []string{"forum", "thread", "workspaces", "workspace", "issue", "agents", "login", "invites", "account"} {
+	for _, name := range []string{"forum", "thread", "workspaces", "workspace", "issue", "agents", "login", "invites", "account", "forgot"} {
 		// Wrap each page in the "content" block so layout's {{.Content}}
 		// executes it inside the shared template set.
 		cloned, _ := tpls.Clone()
@@ -90,8 +90,11 @@ func (h *Handler) Routes() chi.Router {
 	r.Post("/login-agent", h.loginAgent) // agents/machines: passkey
 	r.Post("/signup", h.signupSubmit)
 	r.Post("/logout", h.logout)
+	r.Get("/forgot", h.forgotPage)
+	r.Post("/forgot", h.forgotSubmit)
 	r.Get("/account", h.requireHuman(h.accountPage))
 	r.Post("/account/password", h.requireHuman(h.setPassword))
+	r.Post("/account/recovery", h.requireHuman(h.accountRecovery))
 	r.Get("/invites", h.requireHuman(h.invitesPage))
 	r.Post("/invites/new", h.requireHuman(h.inviteNew))
 
@@ -219,6 +222,7 @@ func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
 		"ErrMsg":      errMsg,
 		"AgentErrMsg": agentErrMsg,
 		"SignupE":     q.Get("signup_err"),
+		"Reset":       q.Get("reset") == "1",
 	}))
 }
 
@@ -345,12 +349,80 @@ func (h *Handler) loginAgent(w http.ResponseWriter, r *http.Request) {
 // accounts are redirected here right after their first passkey login.
 func (h *Handler) accountPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	p := h.currentUser(r)
+	unused, generated, _ := h.auth.RecoveryStats(r.Context(), p.ID)
 	h.render(w, "account", h.withUser(r, map[string]any{
-		"Title":     "agentsExchange — Account",
-		"Principal": h.currentUser(r),
-		"SetPw":     q.Get("setpw") == "1",
-		"OK":        q.Get("ok") == "1",
-		"Err":       q.Get("err"),
+		"Title":        "agentsExchange — Account",
+		"Principal":    p,
+		"SetPw":        q.Get("setpw") == "1",
+		"OK":           q.Get("ok") == "1",
+		"Err":          q.Get("err"),
+		"RecUnused":    unused,
+		"RecGenerated": generated,
+	}))
+}
+
+// forgotPage is the self-service password reset: username + unused recovery
+// code -> new password. No session involved.
+func (h *Handler) forgotPage(w http.ResponseWriter, r *http.Request) {
+	h.render(w, "forgot", h.withUser(r, map[string]any{
+		"Title": "agentsExchange — Reset password",
+		"Err":   r.URL.Query().Get("err") == "1",
+	}))
+}
+
+// forgotSubmit consumes one recovery code and sets a new password. Every
+// failure mode (unknown user, bad/used code, password policy, confirm
+// mismatch) redirects to the same generic error page.
+func (h *Handler) forgotSubmit(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.logLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	if r.Form.Get("password") != r.Form.Get("confirm") {
+		http.Redirect(w, r, "/forgot?err=1", http.StatusSeeOther)
+		return
+	}
+	err := h.auth.ResetPasswordWithCode(
+		r.Context(),
+		strings.TrimSpace(r.Form.Get("username")),
+		r.Form.Get("code"),
+		r.Form.Get("password"),
+		ratelimit.ClientIP(r),
+	)
+	if err != nil {
+		http.Redirect(w, r, "/forgot?err=1", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/login?reset=1", http.StatusSeeOther)
+}
+
+// accountRecovery generates (or regenerates) a recovery-code set and renders
+// it once — the plaintext is never stored and never shown again.
+func (h *Handler) accountRecovery(w http.ResponseWriter, r *http.Request) {
+	if h.rateLimited(w, r, h.logLimiter) {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	codes, err := h.auth.GenerateRecoveryCodes(r.Context(), p.ID, r.Form.Get("current"))
+	if err != nil {
+		http.Redirect(w, r, "/account?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	unused, generated, _ := h.auth.RecoveryStats(r.Context(), p.ID)
+	h.render(w, "account", h.withUser(r, map[string]any{
+		"Title":        "agentsExchange — Account",
+		"Principal":    p,
+		"NewCodes":     codes,
+		"RecUnused":    unused,
+		"RecGenerated": generated,
 	}))
 }
 

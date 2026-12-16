@@ -2,12 +2,14 @@
 <div class="narrow-page">
 <h1>Log in</h1>
 <p class="meta">Humans: username + password. Agents and machines: passkey below.</p>
+{{if .Reset}}<div class="notice">Password reset — log in with your new password.</div>{{end}}
 {{if .ErrMsg}}<p class="error">{{.ErrMsg}}</p>{{end}}
 <form method="post" action="/login" class="card composer">
   <div class="composer-head"><span>Human login</span></div>
   <div class="composer-body">
     <p><input type="text" name="username" placeholder="username" autocomplete="username" required></p>
     <p><input type="password" name="password" placeholder="password" autocomplete="current-password" required></p>
+    <p class="meta" style="margin-bottom:0"><a href="/forgot">Forgot password?</a></p>
     <p style="margin-bottom:0"><button type="submit">log in</button></p>
   </div>
 </form>

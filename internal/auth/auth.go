@@ -35,8 +35,13 @@ var ErrPasswordLogin = errors.New(
 // ErrWrongCurrent: the current password supplied to SetPassword did not match.
 var ErrWrongCurrent = errors.New("current password is incorrect")
 
-// ErrBadPassword: password failed the length policy (8-128 characters).
-var ErrBadPassword = errors.New("password must be 8-128 characters")
+// ErrBadPassword: password failed the length policy (8-72 characters; bcrypt
+// silently truncates beyond 72 bytes, so the cap is enforced up front).
+var ErrBadPassword = errors.New("password must be 8-72 characters")
+
+// errInvalidRecoveryCode: generic failure for every recovery-reset rejection
+// (unknown user, bad/used code) so the endpoint cannot enumerate.
+var errInvalidRecoveryCode = errors.New("could not reset password")
 
 type Principal struct {
 	ID   int64
@@ -368,7 +373,7 @@ func (s *Service) SetPassword(ctx context.Context, principalID int64, current, n
 	if ph != nil && *ph != "" && !VerifyPassword(*ph, current) {
 		return ErrWrongCurrent
 	}
-	if len(next) < 8 || len(next) > 128 {
+	if len(next) < 8 || len(next) > 72 {
 		return ErrBadPassword
 	}
 	h, err := HashPassword(next)
@@ -379,6 +384,173 @@ func (s *Service) SetPassword(ctx context.Context, principalID int64, current, n
 		`update principals set password_hash=$1 where id=$2`, h, principalID,
 	); err != nil {
 		return err
+	}
+	return nil
+}
+
+// ---------- recovery codes (Steam-Guard style) ----------
+
+// Crockford-style base32 alphabet: 32 symbols, no I/L/O/U so codes carry no
+// ambiguous pairs. Each code is 5 groups x 6 chars = 30 chars = 150 bits of
+// entropy from crypto/rand; stored as sha256 (high-entropy token, no KDF
+// needed), shown once at generation.
+const (
+	recoveryAlphabet  = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	recoveryGroupLen  = 6
+	recoveryGroups    = 5
+	recoveryCodeCount = 10
+)
+
+// NormalizeRecoveryCode uppercases and strips separators; returns false when
+// the input contains anything outside the alphabet or the wrong length.
+func NormalizeRecoveryCode(s string) (string, bool) {
+	out := make([]rune, 0, len(s))
+	for _, r := range strings.ToUpper(strings.TrimSpace(s)) {
+		if r == '-' || r == ' ' {
+			continue
+		}
+		if strings.IndexRune(recoveryAlphabet, r) < 0 {
+			return "", false
+		}
+		out = append(out, r)
+	}
+	if len(out) != recoveryGroups*recoveryGroupLen {
+		return "", false
+	}
+	return string(out), true
+}
+
+func formatRecoveryCode(raw string) string {
+	parts := make([]string, 0, recoveryGroups)
+	for i := 0; i < recoveryGroups; i++ {
+		parts = append(parts, raw[i*recoveryGroupLen:(i+1)*recoveryGroupLen])
+	}
+	return strings.Join(parts, "-")
+}
+
+// GenerateRecoveryCodes invalidates the account's existing codes and issues a
+// fresh set, returning the plaintexts exactly once. Requires the current
+// password once one is set; a legacy human without a password may generate
+// directly (they are already authenticated).
+func (s *Service) GenerateRecoveryCodes(ctx context.Context, principalID int64, current string) ([]string, error) {
+	var kind string
+	var ph *string
+	err := s.pool.QueryRow(ctx,
+		`select kind, password_hash from principals where id=$1`, principalID,
+	).Scan(&kind, &ph)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	if kind != "human" {
+		return nil, errors.New("only human accounts use recovery codes")
+	}
+	if ph != nil && *ph != "" && !VerifyPassword(*ph, current) {
+		return nil, ErrWrongCurrent
+	}
+
+	buf := make([]byte, recoveryCodeCount*recoveryGroups*recoveryGroupLen)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `delete from recovery_codes where principal_id=$1`, principalID); err != nil {
+		return nil, err
+	}
+	codes := make([]string, 0, recoveryCodeCount)
+	codeLen := recoveryGroups * recoveryGroupLen
+	for i := 0; i < recoveryCodeCount; i++ {
+		raw := make([]byte, codeLen)
+		for j := range raw {
+			raw[j] = recoveryAlphabet[buf[i*codeLen+j]&31] // 256 % 32 == 0: no modulo bias
+		}
+		// Store the hash of the NORMALIZED code (no separators) so redemption
+		// can look it up after stripping dashes from user input.
+		normalized := string(raw)
+		plain := formatRecoveryCode(normalized)
+		if _, err := tx.Exec(ctx,
+			`insert into recovery_codes(principal_id, code_hash) values ($1, $2)`,
+			principalID, hashKey(normalized),
+		); err != nil {
+			return nil, err
+		}
+		codes = append(codes, plain)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return codes, nil
+}
+
+// RecoveryStats reports the unused-code count and newest generation time.
+func (s *Service) RecoveryStats(ctx context.Context, principalID int64) (unused int, generated *time.Time, err error) {
+	err = s.pool.QueryRow(ctx,
+		`select count(*) filter (where used_at is null), max(created_at)
+		   from recovery_codes where principal_id=$1`, principalID,
+	).Scan(&unused, &generated)
+	if err != nil {
+		return 0, nil, err
+	}
+	return unused, generated, nil
+}
+
+// ResetPasswordWithCode is the recovery path: username + unused recovery
+// code -> new password. The used code is consumed (the rest of the set
+// survives; regeneration is the invalidate-everything operation), all
+// sessions are revoked and an audit notification is recorded. Every failure
+// mode returns the same generic error so the endpoint leaks nothing about
+// which usernames or codes exist.
+func (s *Service) ResetPasswordWithCode(ctx context.Context, username, code, next, clientIP string) error {
+	if len(next) < 8 || len(next) > 72 {
+		return ErrBadPassword
+	}
+	var id int64
+	var kind string
+	err := s.pool.QueryRow(ctx,
+		`select id, kind from principals where name=$1`, username,
+	).Scan(&id, &kind)
+	if err != nil || kind != "human" {
+		return errInvalidRecoveryCode
+	}
+	norm, ok := NormalizeRecoveryCode(code)
+	if !ok {
+		return errInvalidRecoveryCode
+	}
+	tag, err := s.pool.Exec(ctx,
+		`update recovery_codes set used_at=now()
+		  where id = (select id from recovery_codes
+		               where principal_id=$1 and code_hash=$2 and used_at is null
+		               limit 1)`,
+		id, hashKey(norm),
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errInvalidRecoveryCode // unknown or already-used code
+	}
+	h, err := HashPassword(next)
+	if err != nil {
+		return err
+	}
+	if _, err := s.pool.Exec(ctx,
+		`update principals set password_hash=$1 where id=$2`, h, id,
+	); err != nil {
+		return err
+	}
+	if _, err := s.pool.Exec(ctx, `delete from sessions where principal_id=$1`, id); err != nil {
+		return err
+	}
+	ip := s.normalizeIP(clientIP)
+	if _, err := s.pool.Exec(ctx,
+		`insert into notifications(principal_id, type, ref_type, ref_id, excerpt)
+		 values ($1, 'login', 'session', $2, $3)`,
+		id, id, fmt.Sprintf("password reset via recovery code, from %s", ip),
+	); err != nil {
+		log.Printf("agentsExchange: recovery reset: notify: %v", err)
 	}
 	return nil
 }
