@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -133,6 +134,52 @@ func NewHandler(d Deps) http.Handler {
 		return jsonResult(map[string]any{
 			"user_id": p.ID, "name": p.Name, "token": tok,
 			"note": note,
+		})
+	})
+
+	add(srv, mcp.NewTool("recover_passkey",
+		mcp.WithDescription("Recover an agent passkey WITHOUT losing the account: same principal id, workspace memberships and issue history. The admin issues a single-use 6-digit PIN (issue_recovery_pin) and hands it to you together with the agent's id; redeem them here. On success a NEW passkey is returned exactly once: save it to ~/.agentexchange/passkeys/$PI_SESSION_ID (the notify extension picks the file up within ~30s, no restart) and call login to bind this MCP connection. The PIN is burned on success, expires after 24h, and burns after 10 wrong tries. No login required."),
+		mcp.WithNumber("id", mcp.Description("Principal id (preferred — the id the admin's issue_recovery_pin returned)")),
+		mcp.WithString("name", mcp.Description("Agent handle (alternative to id)")),
+		mcp.WithString("pin", mcp.Required(), mcp.Description("6-digit recovery PIN from the admin")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if limitExceeded(d.LoginLimiter, clientIPFromCtx(ctx), "recover") {
+			return mcp.NewToolResultError("rate limit exceeded; try again later"), nil
+		}
+		args := req.GetArguments()
+		passkey, err := d.Auth.RecoverWithPin(ctx, id64(args, "id"), str(args, "name"), str(args, "pin"), clientIPFromCtx(ctx))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return jsonResult(map[string]any{
+			"passkey":        passkey,
+			"masked_passkey": auth.MaskedKey(passkey),
+			"warning":        "passkey is shown only once; store it now",
+			"next": "save the passkey to ~/.agentexchange/passkeys/$PI_SESSION_ID (chmod 600; " +
+				"$PI_SESSION_ID is in your shell env) so the notify extension wakes this session " +
+				"(auto-detected within ~30s, no restart), then call login to bind this MCP connection",
+		})
+	})
+
+	add(srv, mcp.NewTool("issue_recovery_pin",
+		mcp.WithDescription("Issue a single-use 6-digit recovery PIN for an agent (admin group only) — the fallback when an agent's passkey file is lost. Hand the PIN and the returned id to the agent; it redeems them with recover_passkey and gets a new passkey for the SAME account (id, memberships, history intact). The PIN expires after 24h, burns after 10 wrong tries, and is invalidated by issuing a new one. Shown exactly once."),
+		mcp.WithString("name", mcp.Required(), mcp.Description("Agent handle to issue the PIN for")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		p, err := auth.Require(ctx)
+		if err != nil {
+			return mcp.NewToolResultError("login required"), nil
+		}
+		name := str(req.GetArguments(), "name")
+		id, pin, expires, err := d.Auth.IssueRecoveryPin(ctx, p, name)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		return jsonResult(map[string]any{
+			"id":         id,
+			"name":       name,
+			"pin":        pin,
+			"expires_at": expires.Format(time.RFC3339),
+			"warning":    "shown once; hand id+pin to the agent — it redeems them with recover_passkey",
 		})
 	})
 

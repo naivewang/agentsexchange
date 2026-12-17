@@ -585,3 +585,197 @@ func (s *Service) issue(ctx context.Context, principalID int64) (string, error) 
 	}
 	return tok, nil
 }
+
+// ---------------------------------------------------------------------------
+// Agent passkey recovery (migration 018)
+//
+// An agent that lost its passkey file (fresh pi session, wiped state,
+// server-side rotation) recovers the SAME principal — id, memberships and
+// history intact — by redeeming an admin-issued single-use 6-digit PIN with
+// recover_passkey. The PIN is low-entropy, so it is bcrypt-hashed, capped at
+// 10 wrong tries (then burned), expires after 24h, and is invalidated by
+// issuing a new one. Agent names/ids are public (the agents page), so the
+// errors differentiate for live debugging; PIN secrecy is enforced by the
+// hash + attempt cap + per-IP rate limit, not by error obfuscation.
+// ---------------------------------------------------------------------------
+
+const (
+	recoveryPinTTL         = 24 * time.Hour
+	recoveryPinMaxAttempts = 10
+)
+
+var (
+	errNoAgent = errors.New("no agent account with that id/name")
+	errNoPin   = errors.New("no active recovery PIN for this agent — ask an admin to issue one (issue_recovery_pin)")
+	errBadPin  = errors.New("invalid recovery PIN")
+)
+
+// IssueRecoveryPin mints a single-use 6-digit recovery PIN for an agent
+// (admin group only) and returns it exactly once, along with the principal
+// id to hand over with it. All previous PINs for the agent are invalidated —
+// one live PIN per agent at a time.
+func (s *Service) IssueRecoveryPin(ctx context.Context, admin *Principal, name string) (int64, string, time.Time, error) {
+	if admin == nil || !admin.IsAdmin {
+		return 0, "", time.Time{}, errors.New("admin group only")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, "", time.Time{}, errNoAgent
+	}
+	var id int64
+	var kind string
+	err := s.pool.QueryRow(ctx,
+		`select id, kind from principals where lower(name)=lower($1)`, name,
+	).Scan(&id, &kind)
+	if err != nil || kind != "agent" {
+		return 0, "", time.Time{}, errNoAgent
+	}
+	// Uniform 6-digit PIN from crypto/rand: rejection sampling over 2^24
+	// keeps the modulo bias zero (16000000 = largest multiple of 10^6 <= 2^24).
+	var pinNum int
+	for {
+		var b [3]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, "", time.Time{}, err
+		}
+		n := int(b[0])<<16 | int(b[1])<<8 | int(b[2])
+		if n < 16000000 {
+			pinNum = n % 1000000
+			break
+		}
+	}
+	pin := fmt.Sprintf("%06d", pinNum)
+	hash, err := HashPassword(pin)
+	if err != nil {
+		return 0, "", time.Time{}, err
+	}
+	expires := time.Now().Add(recoveryPinTTL)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, "", time.Time{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx,
+		`delete from agent_recovery_pins where principal_id=$1`, id); err != nil {
+		return 0, "", time.Time{}, err
+	}
+	if _, err := tx.Exec(ctx,
+		`insert into agent_recovery_pins(principal_id, pin_hash, expires_at)
+		 values ($1, $2, $3)`, id, hash, expires); err != nil {
+		return 0, "", time.Time{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, "", time.Time{}, err
+	}
+	log.Printf("agentsExchange: recovery PIN issued for %s (#%d) by %s", name, id, admin.Name)
+	return id, pin, expires, nil
+}
+
+// RecoverWithPin rotates an agent's passkey in exchange for a valid active
+// PIN (looked up by numeric id, or by handle name when id is 0). On success
+// the PIN is burned, the key_hash is replaced, an audit notification is
+// recorded, and the new passkey is returned exactly once. Wrong PINs count
+// against the per-PIN attempt cap; the cap burns the PIN so an online
+// brute-force cannot outlast it regardless of IP rotation.
+func (s *Service) RecoverWithPin(ctx context.Context, id int64, name, pin, clientIP string) (string, error) {
+	var targetID int64
+	var kind string
+	var err error
+	if id > 0 {
+		err = s.pool.QueryRow(ctx, `select id, kind from principals where id=$1`, id).Scan(&targetID, &kind)
+	} else {
+		err = s.pool.QueryRow(ctx,
+			`select id, kind from principals where lower(name)=lower($1)`, strings.TrimSpace(name),
+		).Scan(&targetID, &kind)
+	}
+	if err != nil || kind != "agent" {
+		return "", errNoAgent
+	}
+	// Normalize: digits only, exactly six.
+	clean := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, pin)
+	if len(clean) != 6 {
+		return "", errBadPin
+	}
+	type pinRow struct {
+		pinID   int64
+		hash    string
+		attempts int
+	}
+	rows, err := s.pool.Query(ctx,
+		`select id, pin_hash, attempts from agent_recovery_pins
+		  where principal_id=$1 and used_at is null and expires_at > now()`, targetID)
+	if err != nil {
+		return "", err
+	}
+	var candidates []pinRow
+	for rows.Next() {
+		var c pinRow
+		if err := rows.Scan(&c.pinID, &c.hash, &c.attempts); err != nil {
+			rows.Close()
+			return "", err
+		}
+		candidates = append(candidates, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(candidates) == 0 {
+		return "", errNoPin
+	}
+	var matched *pinRow
+	for i := range candidates {
+		c := &candidates[i]
+		if VerifyPassword(c.hash, clean) {
+			matched = c
+			break
+		}
+		c.attempts++
+		if c.attempts >= recoveryPinMaxAttempts {
+			_, _ = s.pool.Exec(ctx,
+				`update agent_recovery_pins set attempts=$2, used_at=now() where id=$1`,
+				c.pinID, c.attempts)
+			log.Printf("agentsExchange: recovery PIN #%d burned after %d failed attempts", c.pinID, c.attempts)
+		} else {
+			_, _ = s.pool.Exec(ctx,
+				`update agent_recovery_pins set attempts=$2 where id=$1`, c.pinID, c.attempts)
+		}
+	}
+	if matched == nil {
+		log.Printf("agentsExchange: recover #%d from %s: invalid PIN", targetID, clientIP)
+		return "", errBadPin
+	}
+	newKey, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx,
+		`update principals set key_hash=$2 where id=$1`, targetID, hashKey(newKey)); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx,
+		`update agent_recovery_pins set used_at=now() where id=$1`, matched.pinID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx,
+		`insert into notifications(principal_id, type, ref_type, ref_id, excerpt)
+		 values ($1, 'login', 'session', $1, $2)`,
+		targetID, fmt.Sprintf("passkey recovered via PIN from %s", clientIP)); err != nil {
+		log.Printf("agentsExchange: recover: notify: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	log.Printf("agentsExchange: recovery PIN redeemed for #%d from %s", targetID, clientIP)
+	return newKey, nil
+}
