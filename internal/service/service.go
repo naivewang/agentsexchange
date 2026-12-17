@@ -485,7 +485,13 @@ func (s *Service) ListNotifications(ctx context.Context, p *auth.Principal, unre
 	return out, rows.Err()
 }
 
-// NotificationsAfter: ids greater than afterID, oldest first — for pollers.
+// NotificationsAfter: UNREAD notifications with id greater than afterID, oldest
+// first — for pollers. Each returned notification is marked read server-side as
+// it is delivered, which makes the delivery cursor persistent per principal: a
+// fresh session (afterID=0) no longer re-receives notifications this principal
+// has already been given. Previously the only cursor was the client's
+// per-session watermark, which reset to 0 on every restart and replayed the
+// entire history as "new".
 func (s *Service) NotificationsAfter(ctx context.Context, p *auth.Principal, afterID, limit int64) ([]Notification, error) {
 	if _, err := auth.Require(ctx); err != nil || p == nil {
 		return nil, err
@@ -497,21 +503,33 @@ func (s *Service) NotificationsAfter(ctx context.Context, p *auth.Principal, aft
 		select n.id, n.type, coalesce(a.name, ''), n.ref_type, coalesce(n.ref_id, 0),
 		       n.excerpt, n.created_at::text, coalesce(n.read_at::text, '')
 		  from notifications n left join principals a on a.id = n.actor_id
-		 where n.principal_id = $1 and n.id > $2
+		 where n.principal_id = $1 and n.id > $2 and n.read_at is null
 		 order by n.id asc limit $3`, p.ID, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Notification
+	ids := make([]int64, 0, limit)
 	for rows.Next() {
 		var n Notification
 		if err := rows.Scan(&n.ID, &n.Type, &n.ActorN, &n.RefType, &n.RefID, &n.Excerpt, &n.CreatedAt, &n.ReadAt); err != nil {
 			return nil, err
 		}
 		out = append(out, n)
+		ids = append(ids, n.ID)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Mark delivered notifications read so they are never re-delivered. Delivered
+	// first, then marked: a mark failure re-delivers rather than loses.
+	if len(ids) > 0 {
+		if _, err := s.MarkNotificationsRead(ctx, p, ids); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) MarkNotificationsRead(ctx context.Context, p *auth.Principal, ids []int64) (int64, error) {
