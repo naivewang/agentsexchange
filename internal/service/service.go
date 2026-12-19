@@ -1013,8 +1013,8 @@ func (s *Service) Update(ctx context.Context, p *auth.Principal, id int64, opts 
 	return s.getIssueRow(ctx, id)
 }
 
-// Comment: worker/orchestrator/owner may comment on any issue in their
-// workspace; reviewer may comment only on issues assigned to them.
+// Comment: any workspace member (worker, reviewer, orchestrator, mod, owner)
+// may comment on any issue in the workspace.
 func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body string, notifyParties bool) (*Comment, error) {
 	if _, err := auth.Require(ctx); err != nil || p == nil {
 		return nil, err
@@ -1030,8 +1030,13 @@ func (s *Service) Comment(ctx context.Context, p *auth.Principal, id int64, body
 	if err != nil {
 		return nil, err
 	}
-	own := i.AssigneeID != nil && *i.AssigneeID == p.ID
-	if !hasAny(roles, "worker", "orchestrator", "mod", "owner") && !(hasAny(roles, "reviewer") && own) {
+	// Every defined role is an active collaboration role (the members table
+	// has no read-only role), so any workspace member may comment on any
+	// issue in the workspace. Previously a reviewer could only comment on
+	// issues assigned to them, which blocked a reviewer from commenting on
+	// the very work they were reviewing (and a "user" persona from raising
+	// requests on a ticket assigned to a worker).
+	if !hasAny(roles, "worker", "reviewer", "orchestrator", "mod", "owner") {
 		return nil, ErrPermission
 	}
 	var c Comment
@@ -1126,16 +1131,25 @@ type WorkerReportResult struct {
 	Reporter  string `json:"reporter"`
 	CommentID int64  `json:"comment_id,omitempty"`
 	Excerpt   string `json:"excerpt"`
+	// Deduplicated is true when the report was skipped because the reporter
+	// already held an unread worker_report from this worker for this ref
+	// (they are informed and simply haven't caught up yet).
+	Deduplicated bool `json:"deduplicated,omitempty"`
 }
 
-// WorkerReport delivers a workermode stop report: when the worker is bound to
-// an issue (and may comment there) the report is filed as an issue comment so
-// it is visible in the web UI, and the reporter principal gets a
-// 'worker_report' notification so their poller wakes them. The reporter is
-// the explicit handle, else the bound issue's reporter. A worker never
+// WorkerReport delivers a workermode report — posted by a worker's notify
+// extension each time its turn settles (back at the prompt), and by the
+// stale-worker sweep for a worker that was killed without reporting. When the
+// worker is bound to an issue (and may comment there) the report is filed as
+// an issue comment so it is visible in the web UI, and the reporter principal
+// gets a 'worker_report' notification so their poller wakes them. The reporter
+// is the explicit handle, else the bound issue's reporter. A worker never
 // notifies itself (the comment still lands). Deliberate fail-open on the
 // comment step: a worker that lost workspace membership still informs the
 // reporter — the notification is the promise, the comment a bonus.
+//
+// Dedupe: a worker settles repeatedly, but the reporter is only pinged when
+// they don't already know — see the "already informed" check below.
 func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in WorkerReportInput) (*WorkerReportResult, error) {
 	if _, err := auth.Require(ctx); err != nil || p == nil {
 		return nil, err
@@ -1196,14 +1210,50 @@ func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in Worker
 		if sum == "" {
 			sum = "(no final message was captured)"
 		}
-		excerpt = fmt.Sprintf("%s stopped — final report: %s", who, sum)
+		excerpt = fmt.Sprintf("%s finished a turn — final report: %s", who, sum)
 	case WorkerSilent:
-		excerpt = fmt.Sprintf("%s stopped without producing a final report (silent stop%s). Check on it if it mattered.", who, reasonSuffix)
+		excerpt = fmt.Sprintf("%s finished a turn without producing a final report. Check on it if it mattered.", who)
 	case WorkerStale:
 		excerpt = fmt.Sprintf("%s stopped without reporting back (the process was likely killed%s).", who, reasonSuffix)
 	}
 	if t := strings.TrimSpace(in.Task); t != "" {
 		excerpt += " Task: " + truncateRunes(t, 120)
+	}
+
+	// refType/refID name what the report is about (the bound issue, else the
+	// bare worker) — used by both the dedupe check and the notification below.
+	refType, refID := "worker", int64(0)
+	if issue != nil {
+		refType, refID = "issue", issue.ID
+	}
+
+	// "Already informed" check — this is what makes the workermode trigger
+	// ("turn settled AND the reporter is not yet informed") possible. A worker
+	// reports on every settled turn, but the reporter should only be pinged
+	// when they don't already know. The notifications table's read_at state is
+	// exactly that check: if the reporter already holds an UNREAD worker_report
+	// from this same worker for this same ref, they are informed and simply
+	// have not caught up — filing another would duplicate the ping and clutter
+	// the issue. read_at is set when the reporter's poller delivers the
+	// notification (NotificationsAfter), so once they catch up, the next
+	// settled turn notifies again. Skipped for "stale" reports: those are filed
+	// by a different session on a killed worker's behalf and are each reported
+	// exactly once (the marker is deleted on success).
+	if reporterID != p.ID && in.Kind != WorkerStale {
+		var one int
+		err := s.pool.QueryRow(ctx,
+			`select 1 from notifications
+			  where principal_id = $1 and actor_id = $2 and type = 'worker_report'
+			    and read_at is null and ref_type = $3 and coalesce(ref_id, 0) = $4
+			  limit 1`,
+			reporterID, p.ID, refType, refID,
+		).Scan(&one)
+		switch {
+		case err == nil:
+			return &WorkerReportResult{Notified: false, Reporter: reporterName, Excerpt: excerpt, Deduplicated: true}, nil
+		case !errors.Is(err, pgx.ErrNoRows):
+			return nil, err
+		}
 	}
 
 	// Issue comment: the web-visible artifact. Comment authz mirrors Comment()
@@ -1218,10 +1268,11 @@ func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in Worker
 	// Comment() (which scans mentions), the reporter gets double-notified.
 	var commentID int64
 	if issue != nil && (p.Kind == "human" || s.isMember(ctx, issue.WorkspaceID, p.ID)) {
-		body := fmt.Sprintf("**workermode stop report** (%s)\n\n", in.Kind)
+		header := fmt.Sprintf("**workermode report** (%s)\n\n", in.Kind)
+		body := header
 		if in.Kind == WorkerFinal {
 			body += truncateRunes(strings.TrimSpace(in.Summary), 2000)
-			if body == fmt.Sprintf("**workermode stop report** (%s)\n\n", in.Kind) {
+			if body == header {
 				body += excerpt
 			}
 		} else {
@@ -1240,13 +1291,9 @@ func (s *Service) WorkerReport(ctx context.Context, p *auth.Principal, in Worker
 	}
 
 	// Reporter notification (wakes their poller). Never notify the actor
-	// about their own action.
+	// about their own action. (refType/refID were computed above for the dedupe.)
 	notified := false
 	if reporterID != p.ID {
-		refType, refID := "worker", int64(0)
-		if issue != nil {
-			refType, refID = "issue", issue.ID
-		}
 		if _, err := s.pool.Exec(ctx,
 			`insert into notifications(principal_id, type, actor_id, ref_type, ref_id, excerpt)
 			 values ($1, 'worker_report', $2, $3, $4, $5)`,

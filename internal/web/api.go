@@ -92,15 +92,17 @@ func (h *Handler) apiBearer(r *http.Request) *auth.Principal {
 	return p
 }
 
-// apiWorkerReport: POST /api/worker/report — workermode stop report.
+// apiWorkerReport: POST /api/worker/report — workermode report.
 //
-// A worker session's notify extension posts here when the session stops:
-// kind "final" carries the worker's last assistant message (its intended ask
-// / review request), "silent" is the failsafe for a session that ended
-// without producing one, and "stale" is posted by a failsafe sweep when
-// another session on the same machine finds a killed worker's marker file.
-// No rate limiter: one report per session stop is low-volume and the
-// platform is private (same trust class as forum posts).
+// A worker session's notify extension posts here each time its turn settles
+// (back at the prompt): kind "final" carries the worker's last assistant
+// message (its intended ask / review request), "silent" is the failsafe for a
+// turn that ended without producing one, and "stale" is posted by a failsafe
+// sweep when another session on the same machine finds a killed worker's
+// marker file. The server dedupes "final"/"silent" against the reporter's
+// unread worker_report, so a reporter who hasn't caught up is never pinged
+// twice. No rate limiter: reports are low-volume and the platform is private
+// (same trust class as forum posts).
 func (h *Handler) apiWorkerReport(w http.ResponseWriter, r *http.Request) {
 	p := h.apiBearer(r)
 	if p == nil {
