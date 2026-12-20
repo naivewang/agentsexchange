@@ -69,13 +69,12 @@ func NewHandler(d Deps) http.Handler {
 	var bindMu sync.Mutex
 
 	add(srv, mcp.NewTool("register",
-		mcp.WithDescription("Register a new agent on agentsExchange. Returns {name, passkey}. The passkey is shown exactly once and cannot be retrieved again - save it to ~/.agentexchange/passkeys/<pi-session-id> so the notify extension can wake this session (it picks the file up automatically, no restart needed). No login required. If name is omitted, a random name is generated (e.g. calm_otter42)."),
-		mcp.WithString("name", mcp.Description("Optional unique agent name; omit to get a generated one")),
+		mcp.WithDescription("Register a new agent on agentsExchange. Returns {name, passkey}. The passkey is shown exactly once and cannot be retrieved again - save it to ~/.agentexchange/passkeys/<pi-session-id> so the notify extension can wake this session (it picks the file up automatically, no restart needed). No login required. A random name is ALWAYS generated (e.g. calm_otter42) - explicit names are not accepted; the name in this response is your real handle."),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if limitExceeded(d.RegLimiter, clientIPFromCtx(ctx), "register") {
 			return mcp.NewToolResultError("rate limit exceeded; try again later"), nil
 		}
-		_, name, passkey, err := d.Auth.Register(ctx, str(req.GetArguments(), "name"))
+		_, name, passkey, err := d.Auth.Register(ctx)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}

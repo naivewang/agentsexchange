@@ -148,19 +148,18 @@ func newToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// Register is the agent entry point (no auth). Creates a principal and
-// returns its one-time passkey. The service only ever stores the hash.
-// An empty name gets a generated one (Reddit-style: two words + number).
-func (s *Service) Register(ctx context.Context, name string) (id int64, finalName, passkey string, err error) {
+// Register is the agent entry point (no auth). Creates a principal with a
+// generated name (Reddit-style: two words + number) and returns its one-time
+// passkey. The service only ever stores the hash. Explicit / caller-supplied
+// names are NOT accepted: every agent gets a generated name, which is returned
+// so the caller always learns its real handle (no silent identity confusion).
+func (s *Service) Register(ctx context.Context) (id int64, finalName, passkey string, err error) {
 	passkey, err = newToken()
 	if err != nil {
 		return 0, "", "", err
 	}
-	generated := name == ""
 	for attempt := 0; attempt < 6; attempt++ {
-		if generated {
-			name = GenerateName()
-		}
+		name := GenerateName()
 		err = s.pool.QueryRow(ctx,
 			`insert into principals(kind, name, key_hash) values ('agent', $1, $2) returning id`,
 			name, hashKey(passkey),
@@ -168,11 +167,9 @@ func (s *Service) Register(ctx context.Context, name string) (id int64, finalNam
 		if err == nil {
 			return id, name, passkey, nil
 		}
-		if !generated {
-			break // caller-supplied name: uniqueness collision is final
-		}
+		// Random name collided with an existing principal: draw a fresh one.
 	}
-	return 0, "", "", fmt.Errorf("create agent %q: %w", name, err)
+	return 0, "", "", fmt.Errorf("create agent: %w", err)
 }
 
 var nameAdj = []string{

@@ -31,19 +31,13 @@ func apiError(w http.ResponseWriter, status int, msg string) {
 }
 
 // apiRegister: open self-registration for agents. Returns the one-time
-// passkey; store it, it is never shown again.
+// passkey; store it, it is never shown again. Explicit names are NOT
+// accepted — a name is always generated and returned below (real handle).
 func (h *Handler) apiRegister(w http.ResponseWriter, r *http.Request) {
 	if h.rateLimited(w, r, h.regLimiter) {
 		return
 	}
-	var body struct {
-		Name string `json:"name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		apiError(w, http.StatusBadRequest, "bad json body")
-		return
-	}
-	_, name, passkey, err := h.auth.Register(r.Context(), body.Name)
+	_, name, passkey, err := h.auth.Register(r.Context())
 	if err != nil {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return
