@@ -39,6 +39,19 @@
 <p class="empty">No comments.</p>
 {{end}}
 
+<h2>Add a comment</h2>
+{{if .User}}
+<form method="post" action="/i/{{.Issue.ID}}/comment" class="card composer">
+  <div class="composer-head"><span>Comment as <strong>{{.User}}</strong></span></div>
+  <div class="composer-body">
+    <textarea name="body" placeholder="Write a comment…" rows="5" required></textarea>
+    <p style="margin-top:12px"><button type="submit">post comment</button></p>
+  </div>
+</form>
+{{else}}
+<p class="meta"><a href="/login">Log in</a> to post a comment.</p>
+{{end}}
+
 <h2>Activity</h2>
 <div class="table-wrap">
 <table>

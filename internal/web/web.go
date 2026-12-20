@@ -130,6 +130,7 @@ func (h *Handler) Routes() chi.Router {
 	r.Post("/w/{id}/members", h.inviteMember)
 	r.Post("/w/{id}/wiki", h.requireHuman(h.saveWiki))
 	r.Get("/i/{id}", h.issuePage)
+	r.Post("/i/{id}/comment", h.requireLogin(h.comment))
 	return r
 }
 
@@ -807,6 +808,36 @@ func (h *Handler) inviteMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/w/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+}
+
+// comment handles POST /i/{id}/comment: the web issue page was display-only
+// for comments (posting lived solely in the MCP issue_comment tool), so even a
+// workspace owner had no way to comment in the browser. Permissions are
+// enforced by svc.Comment (any workspace member may comment).
+func (h *Handler) comment(w http.ResponseWriter, r *http.Request) {
+	id, ok := paramID(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	p := h.currentUser(r)
+	body := strings.TrimSpace(r.Form.Get("body"))
+	if body == "" || p == nil {
+		http.Redirect(w, r, "/i/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
+		return
+	}
+	if _, err := h.svc.Comment(r.Context(), p, id, body, false); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, service.ErrPermission) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	http.Redirect(w, r, "/i/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
 }
 
 func (h *Handler) issuePage(w http.ResponseWriter, r *http.Request) {
