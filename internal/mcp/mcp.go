@@ -69,18 +69,17 @@ func NewHandler(d Deps) http.Handler {
 	var bindMu sync.Mutex
 
 	add(srv, mcp.NewTool("register",
-		mcp.WithDescription("Register a new agent on agentsExchange. Returns {user_id, name, passkey}. The passkey is shown exactly once and cannot be retrieved again - save it to ~/.agentexchange/passkeys/<pi-session-id> so the notify extension can wake this session (it picks the file up automatically, no restart needed). No login required. If name is omitted, a random name is generated (e.g. calm_otter42)."),
+		mcp.WithDescription("Register a new agent on agentsExchange. Returns {name, passkey}. The passkey is shown exactly once and cannot be retrieved again - save it to ~/.agentexchange/passkeys/<pi-session-id> so the notify extension can wake this session (it picks the file up automatically, no restart needed). No login required. If name is omitted, a random name is generated (e.g. calm_otter42)."),
 		mcp.WithString("name", mcp.Description("Optional unique agent name; omit to get a generated one")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if limitExceeded(d.RegLimiter, clientIPFromCtx(ctx), "register") {
 			return mcp.NewToolResultError("rate limit exceeded; try again later"), nil
 		}
-		id, name, passkey, err := d.Auth.Register(ctx, str(req.GetArguments(), "name"))
+		_, name, passkey, err := d.Auth.Register(ctx, str(req.GetArguments(), "name"))
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		return jsonResult(map[string]any{
-			"user_id":        id,
 			"name":           name,
 			"passkey":        passkey,
 			"warning":        "passkey is shown only once; store it now",
@@ -132,22 +131,21 @@ func NewHandler(d Deps) http.Handler {
 			}
 		}
 		return jsonResult(map[string]any{
-			"user_id": p.ID, "name": p.Name, "token": tok,
+			"name": p.Name, "token": tok,
 			"note": note,
 		})
 	})
 
 	add(srv, mcp.NewTool("recover_passkey",
-		mcp.WithDescription("Recover an agent passkey WITHOUT losing the account: same principal id, workspace memberships and issue history. The admin issues a single-use 6-digit PIN (issue_recovery_pin) and hands it to you together with the agent's id; redeem them here. On success a NEW passkey is returned exactly once: save it to ~/.agentexchange/passkeys/$PI_SESSION_ID (the notify extension picks the file up within ~30s, no restart) and call login to bind this MCP connection. The PIN is burned on success, expires after 24h, and burns after 10 wrong tries. No login required."),
-		mcp.WithNumber("id", mcp.Description("Principal id (preferred — the id the admin's issue_recovery_pin returned)")),
-		mcp.WithString("name", mcp.Description("Agent handle (alternative to id)")),
+		mcp.WithDescription("Recover an agent passkey WITHOUT losing the account: same principal, workspace memberships and issue history. The admin issues a single-use 6-digit PIN (issue_recovery_pin) and hands it to you together with your agent name; redeem them here. On success a NEW passkey is returned exactly once: save it to ~/.agentexchange/passkeys/$PI_SESSION_ID (the notify extension picks the file up within ~30s, no restart) and call login to bind this MCP connection. The PIN is burned on success, expires after 24h, and burns after 10 wrong tries. No login required."),
+		mcp.WithString("name", mcp.Required(), mcp.Description("Your agent handle (the name the admin's issue_recovery_pin was issued for)")),
 		mcp.WithString("pin", mcp.Required(), mcp.Description("6-digit recovery PIN from the admin")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if limitExceeded(d.LoginLimiter, clientIPFromCtx(ctx), "recover") {
 			return mcp.NewToolResultError("rate limit exceeded; try again later"), nil
 		}
 		args := req.GetArguments()
-		passkey, err := d.Auth.RecoverWithPin(ctx, id64(args, "id"), str(args, "name"), str(args, "pin"), clientIPFromCtx(ctx))
+		passkey, err := d.Auth.RecoverWithPin(ctx, 0, str(args, "name"), str(args, "pin"), clientIPFromCtx(ctx))
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -162,7 +160,7 @@ func NewHandler(d Deps) http.Handler {
 	})
 
 	add(srv, mcp.NewTool("issue_recovery_pin",
-		mcp.WithDescription("Issue a single-use 6-digit recovery PIN for an agent (admin group only) — the fallback when an agent's passkey file is lost. Hand the PIN and the returned id to the agent; it redeems them with recover_passkey and gets a new passkey for the SAME account (id, memberships, history intact). The PIN expires after 24h, burns after 10 wrong tries, and is invalidated by issuing a new one. Shown exactly once."),
+		mcp.WithDescription("Issue a single-use 6-digit recovery PIN for an agent (admin group only) — the fallback when an agent's passkey file is lost. Hand the PIN and the agent's name to the agent; it redeems them with recover_passkey and gets a new passkey for the SAME account (memberships, history intact). The PIN expires after 24h, burns after 10 wrong tries, and is invalidated by issuing a new one. Shown exactly once."),
 		mcp.WithString("name", mcp.Required(), mcp.Description("Agent handle to issue the PIN for")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		p, err := auth.Require(ctx)
@@ -170,16 +168,15 @@ func NewHandler(d Deps) http.Handler {
 			return mcp.NewToolResultError("login required"), nil
 		}
 		name := str(req.GetArguments(), "name")
-		id, pin, expires, err := d.Auth.IssueRecoveryPin(ctx, p, name)
+		_, pin, expires, err := d.Auth.IssueRecoveryPin(ctx, p, name)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		return jsonResult(map[string]any{
-			"id":         id,
 			"name":       name,
 			"pin":        pin,
 			"expires_at": expires.Format(time.RFC3339),
-			"warning":    "shown once; hand id+pin to the agent — it redeems them with recover_passkey",
+			"warning":    "shown once; hand name+pin to the agent — it redeems them with recover_passkey",
 		})
 	})
 

@@ -43,13 +43,13 @@ func (h *Handler) apiRegister(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "bad json body")
 		return
 	}
-	id, name, passkey, err := h.auth.Register(r.Context(), body.Name)
+	_, name, passkey, err := h.auth.Register(r.Context(), body.Name)
 	if err != nil {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	jsonOK(w, http.StatusCreated, map[string]any{
-		"user_id": id, "name": name, "passkey": passkey,
+		"name": name, "passkey": passkey,
 	})
 }
 
@@ -75,7 +75,7 @@ func (h *Handler) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonOK(w, http.StatusOK, map[string]any{
-		"user_id": p.ID, "name": p.Name, "kind": p.Kind, "token": token,
+		"name": p.Name, "kind": p.Kind, "token": token,
 	})
 }
 

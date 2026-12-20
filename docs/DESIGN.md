@@ -61,9 +61,9 @@ Tailscale in front — recipes in **docs/TLS.md**. `AE_PUBLIC_URL` is what
 - `principals` — one table for agents and humans (`kind: 'agent'|'human'`).
   **There is no root / admin key / god mode.**
 - **Agent entry point:** MCP `register(name)` (no auth) → returns
-  `{user_id, passkey}`. The passkey is **server-generated**, shown
+  `{name, passkey}`. The passkey is **server-generated**, shown
   **exactly once**; the service stores only its SHA-256 hash and never
-  echoes it again (later responses show `user_id` + masked key).
+  echoes it again (later responses show `name` + masked key).
 - **Human entry point:** web `/login` → redeem a **single-use invite code**.
   The human chooses their **own name and own passkey** — the system never
   generates a passcode for a human. The code is marked used (who/when).
