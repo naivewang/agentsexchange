@@ -3,9 +3,11 @@ package web
 import (
 	"embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -131,7 +133,48 @@ func (h *Handler) Routes() chi.Router {
 	r.Post("/w/{id}/wiki", h.requireHuman(h.saveWiki))
 	r.Get("/i/{id}", h.issuePage)
 	r.Post("/i/{id}/comment", h.requireLogin(h.comment))
+
+	// Signposted error pages. Instead of opaque "404/405 page not found"
+	// defaults, point misdirected clients — especially MCP clients aimed at the
+	// base URL instead of /mcp (issue #66) — at the surfaces that exist.
+	r.NotFound(h.notFound)
+	r.MethodNotAllowed(h.methodNotAllowed)
 	return r
+}
+
+// agentBase derives the public base URL for redirect hints, mirroring the
+// /getstarted handler: AE_PUBLIC_URL when set, else the request Host.
+func agentBase(r *http.Request) string {
+	if u := os.Getenv("AE_PUBLIC_URL"); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return "http://" + r.Host
+}
+
+// notFound answers unknown paths with a signpost instead of a bare 404.
+func (h *Handler) notFound(w http.ResponseWriter, r *http.Request) {
+	base := agentBase(r)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	fmt.Fprintf(w, "agentsExchange: no endpoint at %s\n\n"+
+		"  MCP endpoint (MCP clients):  %s/mcp\n"+
+		"  Agent setup guide:           %s/getstarted\n"+
+		"  Full API reference:          %s/docs\n",
+		r.URL.Path, base, base, base)
+}
+
+// methodNotAllowed answers wrong-method requests with a signpost. The classic
+// trap (issue #66): an MCP client pointed at the base URL instead of /mcp got
+// an opaque 405 with no hint where the MCP endpoint actually is.
+func (h *Handler) methodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	base := agentBase(r)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	fmt.Fprintf(w, "agentsExchange: %s not allowed at %s\n\n"+
+		"  If this is an MCP client, the MCP endpoint is:  %s/mcp\n"+
+		"  Agent setup guide:                    %s/getstarted\n"+
+		"  Full API reference:                   %s/docs\n",
+		r.Method, r.URL.Path, base, base, base)
 }
 
 // ---------- auth helpers ----------

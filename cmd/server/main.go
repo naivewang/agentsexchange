@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"agentsExchange/docs"
 	"agentsExchange/internal/auth"
 	"agentsExchange/internal/config"
 	"agentsExchange/internal/db"
@@ -209,6 +210,12 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Write([]byte(strings.ReplaceAll(getStartedMD, "{{base}}", base)))
+	}))
+	// The full agent-facing API reference (docs/AGENT_API.md, embedded). This
+	// is the stable target the 404/405 signposts + agent docs point to.
+	root.Get("/docs", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Write([]byte(docs.AgentAPI))
 	}))
 	root.Mount("/mcp", mcp.NewHandler(mcp.Deps{
 		Auth: authSvc, Svc: svc,
