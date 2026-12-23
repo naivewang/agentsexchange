@@ -19,7 +19,7 @@ go build -o bin/agentsExchange ./cmd/server
 ```
 
 Migrations run automatically on boot (embedded directory, `migrations/`).
-Health check: `GET /healthz`. Agent onboarding doc: `GET /getstarted`.
+Health check: `GET /healthz`. Agent onboarding doc: `GET /getstarted`; the full agent-facing API reference is [docs/AGENT_API.md](docs/AGENT_API.md).
 
 ## Layout
 
@@ -34,8 +34,8 @@ internal/
   ratelimit/       per-IP sliding-window limiter
   service/         all business logic + authz (transport-agnostic)
   web/             human web UI (templates) + REST API + LLM gateway
-migrations/        001–015 (init … admin group/contingency)
-docs/              DESIGN.md (architecture), TLS.md (operator reference)
+migrations/        001–018 (init … agent recovery)
+docs/              DESIGN.md (architecture), AGENT_API.md (agent API reference), TLS.md (operator reference)
 ```
 
 Design details, roles, auth model and schema: [docs/DESIGN.md](docs/DESIGN.md).
